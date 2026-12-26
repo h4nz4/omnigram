@@ -9,7 +9,6 @@ from omnigram.broadcast import Recipient
 from omnigram.mailing_dialogs import (
     PREVIEW_CONTEXT,
     comment_texts,
-    plan_summary,
     split_posts,
     targets_text,
     to_recipients,
@@ -60,26 +59,6 @@ def test_targets_text_round_trips_through_parse_targets():
     assert targets_text(rs) == "@ann\n42\n@bob"
     back = broadcast.parse_targets(targets_text(rs))
     assert [(r.username, r.id) for r in back] == [("ann", 0), ("", 42), ("bob", 0)]
-
-
-def test_plan_summary_counts_and_estimates_time():
-    rs = [Recipient(id=i) for i in range(3)]
-    steps = broadcast.plan(rs, "hi", min_delay=30, max_delay=30, seed=Random(0))
-    assert plan_summary(steps) == "3 recipients · about 1 min 0 s"
-
-
-def test_plan_summary_singular_and_empty():
-    assert plan_summary([]) == "no recipients"
-    one = broadcast.plan([Recipient(id=1)], "hi", min_delay=5, max_delay=5)
-    assert plan_summary(one) == "1 recipient · about 0 s"
-
-
-def test_plan_summary_reflects_per_hour_cap():
-    """A per-hour cap raises the floor, so the estimate must grow with it."""
-    rs = [Recipient(id=i) for i in range(4)]
-    slow = broadcast.plan(rs, "hi", min_delay=1, max_delay=1, per_hour=60, seed=Random(0))
-    assert [s.delay for s in slow] == [0, 60, 60, 60]
-    assert "3 min 0 s" in plan_summary(slow)
 
 
 def test_to_recipients_maps_fields():

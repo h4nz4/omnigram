@@ -21,9 +21,11 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTimeEdit,
     QVBoxLayout,
+    QWidget,
 )
 
-from omnigram import ai, icons
+from omnigram import ai, icons, theme
+from omnigram.i18n import tr
 from omnigram.store import Account
 
 LANGUAGES = ["English", "Russian", "Ukrainian", "Serbian", "Croatian", "Spanish", "German", "French", "Italian",
@@ -48,7 +50,7 @@ def _language_box(value: str, allow_none: bool) -> QComboBox:
     return box
 
 
-class ProfileEditor(QDialog):
+class ProfileEditor(theme.Dialog):
     """Edit an ai.Profile. For a chat, fields start at the effective values (account defaults + overrides); saving
     stores only what differs, and "Use account defaults" drops the chat's overrides (keeping its mode)."""
 
@@ -59,42 +61,42 @@ class ProfileEditor(QDialog):
         self.for_chat = for_chat
         self.reset_requested = False
         p = profile
-        self.mode = _combo(MODE_LABELS, p.mode)
-        self.model = QLineEdit(p.model, placeholderText="the app's default model (Settings → AI)")
-        self.about = QPlainTextEdit(p.about_me, placeholderText="Who you are, in your words: name, what you do, "
-                                                                "where you live, how you usually talk…")
+        self.mode = _combo({mode: tr(label) for mode, label in MODE_LABELS.items()}, p.mode)
+        self.model = QLineEdit(p.model, placeholderText=tr("the app's default model (Settings → AI)"))
+        self.about = QPlainTextEdit(p.about_me, placeholderText=tr("Who you are, in your words: name, what you do, "
+                                                                   "where you live, how you usually talk…"))
         self.about.setFixedHeight(80)
         self.primary = _language_box(p.primary_language, allow_none=False)
         self.secondary = _language_box(p.secondary_language, allow_none=True)
-        self.instructions = QPlainTextEdit(p.instructions, placeholderText="Anything else: topics to avoid, how you "
-                                                                            "sign off, facts it may share…")
-        self.instructions.setFixedHeight(60)
-        self.formality = _combo({"casual": "Casual", "neutral": "Neutral", "formal": "Formal"}, p.formality)
-        self.length = _combo({"short": "Short", "medium": "Medium", "long": "Long"}, p.length)
-        self.emoji = _combo({"none": "None", "some": "Some", "lots": "Lots"}, p.emoji)
-        self.delay_min = QSpinBox(minimum=0, maximum=3600, value=p.delay_min, suffix=" s")
-        self.delay_max = QSpinBox(minimum=0, maximum=3600, value=p.delay_max, suffix=" s")
+        self.instructions = QPlainTextEdit(p.instructions, placeholderText=tr("Anything else: topics to avoid, how you "
+                                                                               "sign off, facts it may share…"))
+        self.instructions.setFixedHeight(80)
+        self.formality = _combo({"casual": tr("Casual"), "neutral": tr("Neutral"), "formal": tr("Formal")}, p.formality)
+        self.length = _combo({"short": tr("Short"), "medium": tr("Medium"), "long": tr("Long")}, p.length)
+        self.emoji = _combo({"none": tr("None"), "some": tr("Some"), "lots": tr("Lots")}, p.emoji)
+        self.delay_min = QSpinBox(minimum=0, maximum=3600, value=p.delay_min, suffix=tr(" s"))
+        self.delay_max = QSpinBox(minimum=0, maximum=3600, value=p.delay_max, suffix=tr(" s"))
         delay = QHBoxLayout()
         delay.addWidget(self.delay_min)
-        delay.addWidget(QLabel("to"))
+        delay.addWidget(QLabel(tr("to")))
         delay.addWidget(self.delay_max)
         delay.addStretch()
-        self.typing = QCheckBox("Show “typing…” for about as long as a person would", checked=p.typing)
-        self.split = QCheckBox("Send long replies as a few shorter messages", checked=p.split)
-        self.follow_up = QCheckBox("Ask follow-up questions and keep the conversation going", checked=p.follow_up)
+        self.typing = QCheckBox(tr("Show “typing…” for about as long as a person would"), checked=p.typing)
+        self.split = QCheckBox(tr("Send long replies as a few shorter messages"), checked=p.split)
+        self.follow_up = QCheckBox(tr("Ask follow-up questions and keep the conversation going"), checked=p.follow_up)
         self.max_in_row = QSpinBox(minimum=1, maximum=100, value=p.max_in_row)
-        self.active = QCheckBox("Only reply automatically between", checked=p.active_hours)
+        self.active = QCheckBox(tr("Only reply automatically between"), checked=p.active_hours)
         self.active_start = QTimeEdit(QTime.fromString(p.active_start, "HH:mm"), displayFormat="HH:mm")
         self.active_end = QTimeEdit(QTime.fromString(p.active_end, "HH:mm"), displayFormat="HH:mm")
         hours = QHBoxLayout()
         hours.addWidget(self.active)
         hours.addWidget(self.active_start)
-        hours.addWidget(QLabel("and"))
+        hours.addWidget(QLabel(tr("and")))
         hours.addWidget(self.active_end)
         hours.addStretch()
-        self.context = QSpinBox(minimum=2, maximum=100, value=p.context, suffix=" messages")
-        self.group_max = QSpinBox(minimum=1, maximum=60, value=p.group_max_per_hour, suffix=" an hour")
-        self.group_gap = QSpinBox(minimum=0, maximum=240, value=p.group_cooldown, suffix=" min apart")
+        self.context = QSpinBox(minimum=2, maximum=100, value=p.context, suffix=tr(" messages"))
+        self.group_max = QSpinBox(minimum=1, maximum=60, value=p.group_max_per_hour, suffix=tr(" an hour"))
+        self.group_gap = QSpinBox(minimum=0, maximum=240, value=p.group_cooldown, suffix=tr(" min apart"))
         group = QHBoxLayout()
         group.addWidget(self.group_max)
         group.addWidget(self.group_gap)
@@ -102,43 +104,46 @@ class ProfileEditor(QDialog):
 
         form = QFormLayout()
         if for_chat:
-            form.addRow("AI in this chat", self.mode)
+            form.addRow(tr("AI in this chat"), self.mode)
         else:
-            form.addRow(QLabel("These apply to every chat of this account. Turn the AI on per chat (chat window → "
-                               "AI: draft / auto); a chat can also override any of these there (AI settings…).",
+            form.addRow(QLabel(tr("These apply to every chat of this account. Turn the AI on per chat (chat window → "
+                                  "AI: draft / auto); a chat can also override any of these there (AI settings…)."),
                                objectName="muted", wordWrap=True))
-        form.addRow("Model", self.model)
-        form.addRow("About me", self.about)
-        form.addRow(QLabel("The AI writes as you, the account's real owner — never as someone else.",
+        form.addRow(tr("Model"), self.model)
+        form.addRow(tr("About me"), self.about)
+        form.addRow(QLabel(tr("The AI writes as you, the account's real owner — never as someone else."),
                            objectName="muted"))
-        form.addRow("Primary language", self.primary)
-        form.addRow("Secondary language", self.secondary)
-        form.addRow(QLabel("It answers in the contact's language when that is one of these; otherwise in the "
-                           "primary.", objectName="muted"))
-        form.addRow("Instructions", self.instructions)
-        form.addRow("Tone", self.formality)
-        form.addRow("Reply length", self.length)
-        form.addRow("Emoji", self.emoji)
-        form.addRow("Reply after", delay)
+        form.addRow(tr("Primary language"), self.primary)
+        form.addRow(tr("Secondary language"), self.secondary)
+        form.addRow(QLabel(tr("It answers in the contact's language when that is one of these; otherwise in the "
+                              "primary."), objectName="muted"))
+        form.addRow(tr("Instructions"), self.instructions)
+        form.addRow(tr("Tone"), self.formality)
+        form.addRow(tr("Reply length"), self.length)
+        form.addRow(tr("Emoji"), self.emoji)
+        form.addRow(tr("Reply after"), delay)
         form.addRow(self.typing)
         form.addRow(self.split)
         form.addRow(self.follow_up)
-        form.addRow("Replies in a row, then hand back", self.max_in_row)
+        form.addRow(tr("Replies in a row, then hand back"), self.max_in_row)
         form.addRow(hours)
-        form.addRow("Context", self.context)
-        form.addRow("In groups, at most", group)
-        form.addRow(QLabel("In groups it answers only when addressed: a mention, a reply to it, or a message Jev "
-                           "reads as meant for you while you're in the conversation. Mentions beyond the limit "
-                           "are skipped, not answered later.", objectName="muted", wordWrap=True))
+        form.addRow(tr("Context"), self.context)
+        form.addRow(tr("In groups, at most"), group)
+        form.addRow(QLabel(tr("In groups it answers only when addressed: a mention, a reply to it, or a message Jev "
+                              "reads as meant for you while you're in the conversation. Mentions beyond the limit "
+                              "are skipped, not answered later."), objectName="muted", wordWrap=True))
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         if for_chat:
-            reset = buttons.addButton("Use account defaults", QDialogButtonBox.ResetRole)
+            reset = buttons.addButton(tr("Use account defaults"), QDialogButtonBox.ResetRole)
             reset.clicked.connect(self.on_reset)
+        body = QWidget()
+        body.setLayout(form)
+        form.setContentsMargins(0, 0, 8, 0)
         layout = QVBoxLayout(self)
-        layout.addLayout(form)
+        layout.addWidget(theme.Scroll(body), 1)
         layout.addWidget(buttons)
 
     def on_reset(self):
@@ -162,7 +167,7 @@ class ProfileEditor(QDialog):
 def edit_account_defaults(parent, window, account: Account) -> bool:
     path = window.ai_store_path(account)
     store = ai.ProfileStore.load(path)
-    editor = ProfileEditor(parent, f"AI settings for all of {account.name or account.session}'s chats",
+    editor = ProfileEditor(parent, tr("AI settings for all of {}'s chats", account.name or account.session),
                            ai.resolve(store.defaults, {}),
                            for_chat=False)
     if editor.exec() != QDialog.Accepted:
@@ -178,13 +183,13 @@ def edit_chat_profile(parent, window, account: Account, c) -> bool:
     path = window.ai_store_path(account)
     store = ai.ProfileStore.load(path)
     chat_id, title = c.id, c.title
-    editor = ProfileEditor(parent, f"AI in {title}", store.profile(chat_id), for_chat=True)
+    editor = ProfileEditor(parent, tr("AI in {}", title), store.profile(chat_id), for_chat=True)
     if editor.exec() != QDialog.Accepted:
         return False
     values = editor.values()
     switching_on = values["mode"] == "auto" and store.profile(chat_id).mode != "auto"
     if switching_on and (why := window.group_auto_refusal(account, c)):
-        QMessageBox.information(parent, "AI", why)
+        QMessageBox.information(parent, tr("AI"), why)
         return False
 
     def change(s: ai.ProfileStore):
@@ -198,22 +203,22 @@ def edit_chat_profile(parent, window, account: Account, c) -> bool:
     return True
 
 
-class AutopilotDialog(QDialog):
+class AutopilotDialog(theme.Dialog):
     """Start/stop the background AI autopilot for the selected accounts; see their Auto chats and flags."""
 
     def __init__(self, window, accounts: list[Account]):
         super().__init__(window)
         self.window, self.accounts = window, accounts
-        self.setWindowTitle("AI autopilot")
+        self.setWindowTitle(tr("AI autopilot"))
         self.setMinimumSize(560, 400)
         self.account = QComboBox()
         for account in accounts:
             self.account.addItem(account.name or account.session, account)
         self.account.currentIndexChanged.connect(self.refresh)
-        defaults = QPushButton(icons.get("sliders-horizontal"), "Account AI settings…")
+        defaults = QPushButton(icons.get("sliders-horizontal"), tr("Account AI settings…"))
         defaults.clicked.connect(self.on_defaults)
-        clear = QPushButton(icons.get("eraser"), "Clear flags")
-        clear.setToolTip("Resume every paused or flagged chat of this account")
+        clear = QPushButton(icons.get("eraser"), tr("Clear flags"))
+        clear.setToolTip(tr("Resume every paused or flagged chat of this account"))
         clear.clicked.connect(self.on_clear)
         pick = QHBoxLayout()
         pick.addWidget(self.account, 1)
@@ -222,11 +227,21 @@ class AutopilotDialog(QDialog):
         self.summary = QPlainTextEdit(readOnly=True)
         self.toggle = QPushButton(objectName="primary")
         self.toggle.clicked.connect(self.on_toggle)
-        note = QLabel("The autopilot answers the chats you set to Auto (chat window → AI), also with the chat window "
-                      "closed, and comes back by itself after a restart. The chat window shares its connection, so "
-                      "you can open it meanwhile; other jobs on the account wait.",
+        note = QLabel(tr("The autopilot answers the chats you set to Auto (chat window → AI), also with the chat "
+                         "window "
+                         "closed, and comes back by itself after a restart. The chat window shares its connection, so "
+                         "you can open it meanwhile; other jobs on the account wait."),
                       objectName="muted", wordWrap=True)
         layout = QVBoxLayout(self)
+        self.setup = QWidget()
+        setup = QHBoxLayout(self.setup)
+        setup.setContentsMargins(0, 0, 0, 0)
+        setup.addWidget(QLabel(pixmap=theme.mark("error").pixmap(16, 16)))
+        setup.addWidget(QLabel(tr("No AI provider yet: the autopilot needs one."), wordWrap=True), 1)
+        settings = QPushButton(tr("Open Settings"))
+        settings.clicked.connect(self.on_settings)
+        setup.addWidget(settings)
+        layout.addWidget(self.setup)
         layout.addLayout(pick)
         layout.addWidget(self.summary, 1)
         layout.addWidget(note)
@@ -240,21 +255,25 @@ class AutopilotDialog(QDialog):
         lines = []
         for account in self.accounts:
             store = ai.ProfileStore.load(self.window.ai_store_path(account))
-            state = "running" if self.window.task_running(f"autopilot/{account.session}") else "stopped"
+            state = tr("running") if self.window.task_running(f"autopilot/{account.session}") else tr("stopped")
             auto = store.auto_chats()
-            lines.append(f"{account.name or account.session} — {state}, {len(auto)} chat(s) in Auto")
+            lines.append(tr("{} — {}, {} chat(s) in Auto", account.name or account.session, state, len(auto)))
             for chat_id, entry in store.chats.items():
                 flag = entry.get("state", {}).get("flag")
                 if flag:
-                    lines.append(f"   ⚑ {entry.get('title', chat_id)}: {flag}")
-        if not self.window.ai_config().ready:
-            lines.insert(0, "✗ No AI provider yet: set one up in Settings → AI.\n")
-        elif not self.window.ai_config().jev_ready:
-            lines.insert(0, "Tip: set up Jev in Settings → AI so the autopilot can tell when not to answer.\n")
+                    lines.append(tr("   needs you: {}: {}", entry.get("title", chat_id), flag))
+        config = self.window.ai_config()
+        self.setup.setVisible(not config.ready)
+        if config.ready and not config.jev_ready:
+            lines.insert(0, tr("Tip: set up Jev in Settings → AI so the autopilot can tell when not to answer.\n"))
         self.summary.setPlainText("\n".join(lines))
         running = self.running()
-        self.toggle.setText(f"Stop ({len(running)} running)" if running else
-                            f"Start for {len(self.accounts)} account(s)")
+        self.toggle.setText(tr("Stop ({} running)", len(running)) if running else
+                            tr("Start for {} account(s)", len(self.accounts)))
+
+    def on_settings(self):
+        self.window.show_settings()
+        self.close()
 
     def current(self) -> Account:
         return self.account.currentData()
@@ -277,7 +296,7 @@ class AutopilotDialog(QDialog):
             self.refresh()
             return
         if not self.window.ai_config().ready:
-            QMessageBox.warning(self, "AI autopilot", "Set up an AI provider first (Settings → AI).")
+            QMessageBox.warning(self, tr("AI autopilot"), tr("Set up an AI provider first (Settings → AI)."))
             return
         self.window.start_autopilots(self.accounts)
         self.refresh()

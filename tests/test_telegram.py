@@ -35,9 +35,18 @@ def test_parse_participants_passes_search_as_str(monkeypatch):
     seen = {}
 
     class FakeClient:
-        async def get_participants(self, chat_id, limit=None, search=""):
+        total = 0
+
+        async def get_input_entity(self, peer):
+            return peer
+
+        def iter_participants(self, chat_id, limit=None, search=""):
             seen.update(chat_id=chat_id, limit=limit, search=search)
-            return []
+            return self
+
+        async def __aiter__(self):
+            return
+            yield
 
     class FakeContext:
         async def __aenter__(self):
@@ -51,8 +60,9 @@ def test_parse_participants_passes_search_as_str(monkeypatch):
 
     monkeypatch.setattr(tg, "_client", lambda *a, **k: FakeContext())
     monkeypatch.setattr(tg, "_authorized", fake_authorized)
-    assert asyncio.run(tg.parse_participants(Path("x.session"), 1, "hash", "", 42, limit=0, search="")) == []
-    assert seen == {"chat_id": 42, "limit": None, "search": ""}
+    assert asyncio.run(tg.parse_participants(Path("x.session"), 1, "hash", "", 42, limit=0, search="")) == {
+        "users": [], "total": 0, "why": "Telegram hides this chat's member list"}
+    assert seen["chat_id"] == 42 and seen["limit"] >= 10**9  # no engine, no limit
     assert isinstance(seen["search"], str)  # None is what broke it
 
 

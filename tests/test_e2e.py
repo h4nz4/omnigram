@@ -7,7 +7,7 @@ Run it with credentials present:
 Fixture (all optional except the session; the folder is gitignored for credentials):
     e2e/<phone>.session        the account (copied to a temp dir before use — the file is never modified)
     e2e/proxy.txt              scheme/format accepted by proxies.normalize()
-    e2e/test_recipient_id.txt  numeric user id that receives the test messages
+    e2e/test_recipient_id.txt  @username (or numeric id) that receives the test messages; must have written to the account
     e2e/<phone>.json           {"app_id": …, "app_hash": …} — same shape read_session_json() reads
 
 api_id/api_hash are required by Telegram for any client and are resolved from, in order:
@@ -33,11 +33,12 @@ from pathlib import Path
 
 import pytest
 
-from omnigram import broadcast, proxies
+from omnigram import broadcast, proxies, runs
 from omnigram import funnel as funnels
 from omnigram import parser as audience
 from omnigram import telegram as tg
 from omnigram.importers import read_session_json
+from omnigram.templates import render
 from omnigram.warmup import warmup_plan
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -137,6 +138,9 @@ async def _flow(session: Path, api_id: int, api_hash: str, proxy: str, recipient
     profile = await _stage(report, "profile incl. bio (read)", tg.get_profile(*creds))
     assert profile is None or set(profile) == {"first_name", "last_name", "username", "about"}, profile
 
+    # @SpamBot answers in the account's language; an "unknown" here shows wording telegram.spam_verdict should learn
+    await _stage(report, "spam check (/start to @SpamBot)", tg.check_spam(*creds))
+
     await _stage(report, "proxy ping to a Telegram DC", proxies.ping(proxy))
     # geo (country + timezone) goes to ipwho.is over TLS through the proxy; a proxy that blocks it is not a code fault
     await _stage(report, "proxy exit-IP geo lookup", proxies.geo(proxy), required=False)
@@ -152,6 +156,7 @@ async def _flow(session: Path, api_id: int, api_hash: str, proxy: str, recipient
         users = await _stage(report, f"parse participants of {label[:40]}",
                              tg.parse_participants(*creds, chat_id, 5), required=False)
         if users:
+            users = users["users"]
             kept = audience.parse_filter([_as_recipient(u) for u in users])
             report(f"      {len(users)} fetched, {len(kept)} kept after parse_filter")
     else:
@@ -161,7 +166,7 @@ async def _flow(session: Path, api_id: int, api_hash: str, proxy: str, recipient
     # Required proof: send to the account's own Saved Messages ('me' always resolves, touches nobody).
     text = "{rand: e2e test | omnigram check}"
     own = [broadcast.Recipient(id=0, username="me")]
-    steps = broadcast.plan(own, text, min_delay=0, max_delay=0)
+    steps = [broadcast.Step(r, render(text)) for r in own]
     lines: list[str] = []
     sent = await _stage(report, "send_many → own Saved Messages (1 step)",
                         tg.send_many(*creds, steps, lines.append))
@@ -170,7 +175,7 @@ async def _flow(session: Path, api_id: int, api_hash: str, proxy: str, recipient
     # The fixture recipient. A bare numeric id is only reachable once this account has seen that user
     # (shared chat / contact / resolved number) — Telegram withholds the access_hash otherwise, so
     # that case is reported rather than failed; an @username always resolves.
-    fixture_steps = broadcast.plan(broadcast.parse_targets(recipient), text, min_delay=0, max_delay=0)
+    fixture_steps = [broadcast.Step(r, render(text)) for r in broadcast.parse_targets(recipient)]
     fixture_lines: list[str] = []
     resolvable = not recipient.lstrip("-").isdigit()
     await _stage(report, f"send_many → {recipient} (fixture recipient)",
@@ -385,3 +390,74 @@ def test_live_e2e(tmp_path):
           f"recipient={recipient}, api_id={'set'}")
     asyncio.run(_flow(local, api_id, api_hash, proxy, recipient, report))
     assert not report.failures, "failed stages: " + "; ".join(report.failures)
+
+
+async def _a_stranger(client) -> str:
+    """The username of some person this account has nothing to do with, from Telegram's public search."""
+    from telethon import functions, types
+    for name in ("alex", "anna", "maria"):
+        found = await client(functions.contacts.SearchRequest(q=name, limit=50))
+        for user in found.users:
+            if (isinstance(user, types.User) and user.username
+                    and not (user.bot or user.deleted or user.is_self or user.contact or user.mutual_contact)
+                    and not await client.get_messages(user, limit=1)):
+                return user.username
+    pytest.skip("Telegram's search returned no person to use as the stranger")
+
+
+async def _broadcast_flow(session: Path, api_id: int, api_hash: str, proxy: str, recipient: str, monkeypatch):
+    """Saved Messages, then the recipient, then a stranger: stopped after the first, continued to the end."""
+    creds = (session, api_id, api_hash, proxy)
+    text = f"omnigram broadcast check {int(time.time())}"
+    [target] = broadcast.parse_targets(recipient)
+    async with tg._client(*creds) as client:
+        await tg._authorized(client)
+        me, stranger = await client.get_me(), await _a_stranger(client)
+        allowed = {me.id, (await client.get_entity(target.username or target.id)).id}
+
+    send_message, sent_to = tg.TelegramClient.send_message, []
+
+    async def guarded(self, user, *args, **kwargs):  # whatever goes wrong, the stranger gets nothing
+        sent_to.append(user.id)
+        assert user.id in allowed, "a message was about to go to a stranger"
+        return await send_message(self, user, *args, **kwargs)
+
+    monkeypatch.setattr(tg.TelegramClient, "send_message", guarded)
+    run = runs.create(session.parent, session.stem, text,
+                      [broadcast.Recipient(id=0, username="me"), target, broadcast.Recipient(id=0, username=stranger)])
+    lines: list[str] = []
+
+    def stop_after_the_first(payload):
+        if payload["event"]["e"] == "sent":
+            job.cancel()
+
+    job = asyncio.create_task(tg.run_broadcast(*creds, str(run.path), lines.append, stop_after_the_first))
+    with pytest.raises(asyncio.CancelledError):
+        await job
+    stopped = runs.load(run.path)
+    print(f"  stopped: {stopped.state}, {stopped.summary()}")
+    assert stopped.state == "stopped" and [p.state for p in stopped.people] == ["sent", "waiting", "waiting"]
+
+    await tg.run_broadcast(*creds, str(run.path), lines.append, lambda payload: None)
+    done = runs.load(run.path)
+    print(f"  continued: {done.state}, {done.summary()}; the stranger: {done.people[2].state}, {done.people[2].why}")
+    assert done.state == "finished" and [p.state for p in done.people] == ["sent", "sent", "skipped"], \
+        [(p.state, p.why) for p in done.people]
+    assert done.people[2].why == "no prior contact" and len(sent_to) == 2
+
+    async with tg._client(*creds) as client:  # what Telegram itself has
+        await tg._authorized(client)
+        copies = {}
+        for who in ("me", target.username or target.id, stranger):
+            copies[who] = [m.id for m in await client.get_messages(who, limit=10) if m.message == text]
+        await client.delete_messages("me", copies["me"])  # the recipient's stays, to be looked at
+        print(f"  in Telegram: {[len(ids) for ids in copies.values()]} (Saved Messages, recipient, stranger)")
+        assert [len(ids) for ids in copies.values()] == [1, 1, 0]
+
+
+def test_live_broadcast_run(tmp_path, monkeypatch):
+    session, proxy, recipient = _fixtures()
+    api_id, api_hash = _credentials(session)
+    local = tmp_path / session.name
+    shutil.copy2(session, local)
+    asyncio.run(_broadcast_flow(local, api_id, api_hash, proxy, recipient, monkeypatch))

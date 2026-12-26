@@ -10,26 +10,33 @@ tests/test_icons.py checks that every name the code uses has its file.
 from functools import cache
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
+from omnigram import theme
+
 DIR = Path(__file__).with_name("icons")
-COLOR = "#e4e6eb"  # the theme's text colour, see window.STYLE
+COLOR = theme.TEXT
+
+
+def _drawn(renderer: QSvgRenderer, size: int, where: QRectF) -> QPixmap:
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    renderer.render(painter, where)
+    painter.end()
+    return pixmap
 
 
 @cache
 def get(name: str, color: str = COLOR) -> QIcon:
-    """The icon `name` in `color`, rendered at 16/32/48 px so it stays crisp at 1x-3x display scaling.
-    Qt derives the greyed-out variant for disabled buttons itself. A missing file raises: tests catch it."""
-    svg = (DIR / f"{name}.svg").read_text("utf-8").replace("currentColor", color)
-    renderer = QSvgRenderer(QByteArray(svg.encode()))
-    icon = QIcon()
-    for size in (16, 32, 48):
-        pixmap = QPixmap(size, size)
-        pixmap.fill(Qt.transparent)
-        painter = QPainter(pixmap)
-        renderer.render(painter)
-        painter.end()
-        icon.addPixmap(pixmap)
+    """The icon `name` in `color`, sharp at 1x-3x display scaling. A missing file raises: tests catch it."""
+    icon, source = QIcon(), (DIR / f"{name}.svg").read_text("utf-8")
+    for mode, ink in ((QIcon.Normal, color), (QIcon.Disabled, theme.OFF)):
+        renderer = QSvgRenderer(QByteArray(source.replace("currentColor", ink).encode()))
+        for size in (16, 24, 32, 48):
+            icon.addPixmap(_drawn(renderer, size, QRectF(0, 0, size, size)), mode)
+        for size in (20, 25, 30, 40, 60):  # for a button (20 px): the same 16 px with room before the text
+            icon.addPixmap(_drawn(renderer, size, QRectF(0, size * 0.1, size * 0.8, size * 0.8)), mode)
     return icon

@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 
 from omnigram.broadcast import Recipient, dedupe
+from omnigram.i18n import tr
 
 
 def parse_filter(recipients: Iterable[Recipient], *, keyword: str = "", require_username: bool = False,
@@ -37,6 +38,14 @@ def parse_filter(recipients: Iterable[Recipient], *, keyword: str = "", require_
             continue
         kept.append(r)
     return dedupe(kept)
+
+
+def read_summary(read: dict) -> str:
+    """What telegram.parse_participants could read, and why not all of it."""
+    count, total = len(read["users"]), read["total"]
+    if read["why"]:
+        return tr("Read {} of {} members: {}", count, total, read["why"])
+    return tr("Read {} of {} members", count, total)
 
 
 def format_recipients(recipients: Sequence[Recipient]) -> list[str]:

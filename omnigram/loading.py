@@ -14,6 +14,9 @@ from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
+from omnigram import theme
+from omnigram.i18n import tr
+
 SLOW_AFTER = 20  # seconds before the overlay suggests the proxy may be slow
 CHANGE_CANCELLED = "Stopped waiting. Telegram may still have applied the change — reopen to check."
 
@@ -36,9 +39,9 @@ class Spinner(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(3, 3, self.width() - 6, self.height() - 6)
-        painter.setPen(QPen(QColor("#2a2c31"), 3.5))
+        painter.setPen(QPen(QColor(theme.LINE), 3.5))
         painter.drawEllipse(rect)
-        painter.setPen(QPen(QColor("#3b82f6"), 3.5, Qt.SolidLine, Qt.RoundCap))
+        painter.setPen(QPen(QColor(theme.ACCENT), 3.5, Qt.SolidLine, Qt.RoundCap))
         painter.drawArc(rect, -self.angle * 16, 100 * 16)
 
 
@@ -55,8 +58,8 @@ class LoadingOverlay(QWidget):
         self.locked: list[QWidget] = []
         self.spinner = Spinner()
         self.status = QLabel(alignment=Qt.AlignCenter, wordWrap=True)
-        self.hint = QLabel("Slow proxy? You can cancel.", objectName="muted", alignment=Qt.AlignCenter)
-        self.cancel_button = QPushButton("Cancel")
+        self.hint = QLabel(tr("Slow proxy? You can cancel."), objectName="muted", alignment=Qt.AlignCenter)
+        self.cancel_button = QPushButton(tr("Cancel"))
         self.cancel_button.clicked.connect(self.cancel)
         layout = QVBoxLayout(self)
         layout.addStretch()
@@ -105,7 +108,7 @@ class LoadingOverlay(QWidget):
         if future is not None:
             future.cancel()
         if self.change:
-            QMessageBox.information(self.parentWidget(), "Stopped", CHANGE_CANCELLED)
+            QMessageBox.information(self.parentWidget(), tr("Stopped"), tr(CHANGE_CANCELLED))
         elif hasattr(self.parentWidget(), "reject"):
             self.parentWidget().reject()
 
@@ -142,7 +145,7 @@ class LoadingOverlay(QWidget):
 
     def tick(self):
         elapsed = int(time.monotonic() - self.started)
-        self.status.setText(f"{self.text} {elapsed} s" if elapsed else self.text)
+        self.status.setText(tr("{} {} s", self.text, elapsed) if elapsed else self.text)
         self.hint.setVisible(elapsed >= SLOW_AFTER)
 
     def eventFilter(self, watched, event):
@@ -151,4 +154,6 @@ class LoadingOverlay(QWidget):
         return False
 
     def paintEvent(self, _event):
-        QPainter(self).fillRect(self.rect(), QColor(17, 18, 20, 215))
+        veil = QColor(theme.BG)
+        veil.setAlpha(225)
+        QPainter(self).fillRect(self.rect(), veil)

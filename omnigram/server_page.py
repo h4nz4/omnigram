@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from omnigram import __version__, icons
+from omnigram import __version__, icons, theme
+from omnigram.i18n import tr
 from omnigram.remote import RemoteError, ServerConfig, find_wheel, install
 from omnigram.server import API
 
@@ -32,22 +33,24 @@ class ServerPage(QWidget):
         self.window = window
         self.remote = window.remote
         config = self.remote.config
-        self.host = QLineEdit(config.host, placeholderText="server address, e.g. 203.0.113.7 or vps.example.com")
+        self.host = QLineEdit(config.host, placeholderText=tr("server address, e.g. 203.0.113.7 or vps.example.com"))
         self.port = QSpinBox(minimum=1, maximum=65535, value=config.port)
-        self.user = QLineEdit(config.user, placeholderText="the Linux user Omnigram runs as")
-        self.key = QLineEdit(config.key, placeholderText="your SSH private key file")
+        self.user = QLineEdit(config.user, placeholderText=tr("the Linux user Omnigram runs as"))
+        self.key = QLineEdit(config.key, placeholderText=tr("your SSH private key file"))
         browse = QPushButton(icons.get("folder-open"), "")
-        browse.setToolTip("Pick the private key file")
+        browse.setToolTip(tr("Pick the private key file"))
+        browse.setAccessibleName(browse.toolTip())
         browse.clicked.connect(self.pick_key)
         key_row = QHBoxLayout()
+        key_row.setSpacing(8)
         key_row.addWidget(self.key, 1)
         key_row.addWidget(browse)
 
-        self.install_button = QPushButton(icons.get("download"), "Install / update")
+        self.install_button = QPushButton(icons.get("download"), tr("Install / update"))
         self.install_button.clicked.connect(self.on_install)
-        self.connect_button = QPushButton(icons.get("server"), "Connect", objectName="primary")
+        self.connect_button = QPushButton(icons.get("server", theme.ON_ACCENT), tr("Connect"), objectName="primary")
         self.connect_button.clicked.connect(self.on_connect)
-        self.backup_button = QPushButton(icons.get("archive"), "Download backup…")
+        self.backup_button = QPushButton(icons.get("archive"), tr("Download backup…"))
         self.backup_button.clicked.connect(self.on_backup)
         buttons = QHBoxLayout()
         for button in (self.connect_button, self.install_button, self.backup_button):
@@ -58,26 +61,39 @@ class ServerPage(QWidget):
         self.overview = QPlainTextEdit(readOnly=True)
         self.overview.setFixedHeight(130)
         self.output = QPlainTextEdit(readOnly=True, objectName="log")
-        self.output.setPlaceholderText("Install and connection steps appear here.")
+        self.output.setPlaceholderText(tr("Install and connection steps appear here."))
 
         form = QFormLayout()
-        form.addRow(QLabel("Keeps accounts working while this app — or this computer — is off: warm-ups, the AI "
-                           "autopilot, funnels, listeners, the online keeper and the status bot run on a Linux "
-                           "server you control. Accounts you move there run only there.", objectName="muted",
+        form.addRow(QLabel(tr("Keeps accounts working while this app — or this computer — is off: warm-ups, the AI "
+                              "autopilot, funnels, listeners, the online keeper and the status bot run on a Linux "
+                              "server you control. Accounts you move there run only there."), objectName="muted",
                            wordWrap=True))
-        form.addRow("Host", self.host)
-        form.addRow("SSH port", self.port)
-        form.addRow("User", self.user)
-        form.addRow("SSH key", key_row)
-        form.addRow(QLabel("Key login only: no password is asked for or stored. The server needs Linux with systemd; "
-                           "its API listens only on a private socket reached through SSH.", objectName="muted",
+        form.addRow(tr("Host"), self.host)
+        form.addRow(tr("SSH port"), self.port)
+        form.addRow(tr("User"), self.user)
+        form.addRow(tr("SSH key"), key_row)
+        form.addRow(QLabel(tr("Key login only: no password is asked for or stored. The server needs Linux with systemd; "
+                              "its API listens only on a private socket reached through SSH."), objectName="muted",
                            wordWrap=True))
-        box = QVBoxLayout(self)
-        box.setContentsMargins(20, 16, 20, 8)
-        box.addWidget(QLabel("Server", objectName="pageTitle"))
+        body = QWidget(maximumWidth=820)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(body, 1)
+        outer.addStretch()
+        box = QVBoxLayout(body)
+        box.setContentsMargins(24, 20, 24, 16)
+        box.setSpacing(14)
+        form.setHorizontalSpacing(20)
+        form.setVerticalSpacing(10)
+        box.addWidget(QLabel(tr("Server"), objectName="pageTitle"))
         box.addLayout(form)
         box.addLayout(buttons)
-        box.addWidget(self.status)
+        self.mark = QLabel()
+        status = QHBoxLayout()
+        status.setSpacing(8)
+        status.addWidget(self.mark)
+        status.addWidget(self.status, 1)
+        box.addLayout(status)
         box.addWidget(self.overview)
         box.addWidget(self.output, 1)
         self.refresh()
@@ -88,7 +104,7 @@ class ServerPage(QWidget):
         self.output.appendPlainText(f"{datetime.now():%H:%M:%S}  {line}")
 
     def pick_key(self):
-        path, _ = QFileDialog.getOpenFileName(self, "SSH private key", str(Path.home() / ".ssh"))
+        path, _ = QFileDialog.getOpenFileName(self, tr("SSH private key"), str(Path.home() / ".ssh"))
         if path:
             self.key.setText(path)
 
@@ -107,14 +123,14 @@ class ServerPage(QWidget):
         if (config.host, config.port) != (old.host, old.port) and old.host:
             if on_server := [a for a in self.window.model.accounts if a.placement == "server"]:
                 names = ", ".join(a.name or a.session for a in on_server[:5])
-                QMessageBox.warning(self, "Server", f"{len(on_server)} account(s) still run on {old.host}: {names}. "
-                                                    "Move them back first (right-click → Move back to this "
-                                                    "computer).")
+                QMessageBox.warning(self, tr("Server"), tr("{} account(s) still run on {}: {}. "
+                                                       "Move them back first (right-click → Move back to this "
+                                                       "computer).", len(on_server), old.host, names))
                 self.host.setText(old.host)
                 self.port.setValue(old.port)
                 return False
         if not config.ready:
-            QMessageBox.information(self, "Server", "Fill in the host, user and SSH key first.")
+            QMessageBox.information(self, tr("Server"), tr("Fill in the host, user and SSH key first."))
             return False
         self.remote.configure(config)
         return True
@@ -127,20 +143,20 @@ class ServerPage(QWidget):
         try:
             lines, fingerprints = ssh.scan()
         except RemoteError as e:
-            QMessageBox.warning(self, "Server", str(e))
+            QMessageBox.warning(self, tr("Server"), str(e))
             return False
-        box = QMessageBox(QMessageBox.Question, "Trust this server?",
-                          f"First connection to {self.remote.config.host}. Its SSH host key fingerprints are:\n\n"
-                          + "\n".join(fingerprints) + "\n\nCompare them with what your hosting provider shows "
-                          "(or `ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub` on the server). Trust them?", parent=self)
-        trust = box.addButton("Trust", QMessageBox.AcceptRole)
+        box = QMessageBox(QMessageBox.Question, tr("Trust this server?"),
+                          tr("First connection to {}. Its SSH host key fingerprints are:\n\n", self.remote.config.host)
+                          + "\n".join(fingerprints) + tr("\n\nCompare them with what your hosting provider shows "
+                             "(or `ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub` on the server). Trust them?"), parent=self)
+        trust = box.addButton(tr("Trust"), QMessageBox.AcceptRole)
         cancel = box.addButton(QMessageBox.Cancel)
         box.setDefaultButton(cancel)
         box.exec()
         if box.clickedButton() is not trust:
             return False
         ssh.trust(lines)
-        self.say(f"trusted {self.remote.config.host}'s host key")
+        self.say(tr("trusted {}'s host key", self.remote.config.host))
         return True
 
     # ---- actions ----------------------------------------------------------------------------------------------
@@ -151,10 +167,10 @@ class ServerPage(QWidget):
         try:
             wheel = find_wheel(self.window.store.sessions.parent / "tmp")
         except RemoteError as e:
-            QMessageBox.warning(self, "Server", f"No server package to install: {e}")
+            QMessageBox.warning(self, tr("Server"), tr("No server package to install: {}", e))
             return
         self.install_button.setEnabled(False)
-        self.say(f"installing Omnigram {__version__} on {self.remote.config.target}…")
+        self.say(tr("installing Omnigram {} on {}…", __version__, self.remote.config.target))
         step = lambda text: self.window._call.emit(lambda: self.say(text))  # noqa: E731 - from the Telethon thread
 
         def done(future):
@@ -165,7 +181,7 @@ class ServerPage(QWidget):
                 self.say(f"✗ {e}")
                 return
             self.remote.configure(ServerConfig(**{**vars(self.remote.config), "socket": socket}))
-            self.say("✓ installed and running; connecting…")
+            self.say(tr("✓ installed and running; connecting…"))
             self.remote.stop()
             self.connect()
 
@@ -175,33 +191,33 @@ class ServerPage(QWidget):
         if self.remote.state in ("online", "connecting", "offline"):
             self.remote.stop()
             self.window.settings.set("server_connect", False)
-            self.say("disconnected")
+            self.say(tr("disconnected"))
             return
         if self.apply_form() and self.trust_host():
             self.connect()
 
     def connect(self):
         self.window.settings.set("server_connect", True)
-        self.say(f"connecting to {self.remote.config.target}…")
+        self.say(tr("connecting to {}…", self.remote.config.target))
         self.remote.start()
         self.refresh()
 
     def on_backup(self):
         default = f"omnigram-server-backup-{datetime.now():%Y%m%d-%H%M}.zip"
-        path, _ = QFileDialog.getSaveFileName(self, "Download server backup", default, "Zip archive (*.zip)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Download server backup"), default, tr("Zip archive (*.zip)"))
         if not path:
             return
         self.backup_button.setEnabled(False)
-        self.say("downloading the server's backup…")
+        self.say(tr("downloading the server's backup…"))
 
         def done(future):
             self.backup_button.setEnabled(True)
             try:
                 future.result()
             except Exception as e:
-                self.say(f"✗ backup: {e}")
+                self.say(tr("✗ backup: {}", e))
                 return
-            self.say(f"✓ saved {path} — Accounts → Restore sessions reads it")
+            self.say(tr("✓ saved {} — Add accounts → Restore sessions reads it", path))
 
         self.window.run(self.remote.download_backup(Path(path)), done)
 
@@ -212,20 +228,21 @@ class ServerPage(QWidget):
 
     def refresh(self):
         r = self.remote
-        state = STATES.get(r.state, r.state)
+        state = tr(STATES.get(r.state, r.state))
         if r.state == "online":
-            state += f" — Omnigram {r.version} on {r.config.host}"
+            state += tr(" — Omnigram {} on {}", r.version, r.config.host)
         if self.outdated():
-            state += f". This app is {__version__}: press Install / update."
+            state += tr(". This app is {}: press Install / update.", __version__)
         if r.error and r.state != "online":
             state += f" ({r.error})"
         self.status.setText(state)
-        self.connect_button.setText("Disconnect" if r.state != "off" else "Connect")
+        self.mark.setPixmap(theme.mark(r.state).pixmap(16, 16))
+        self.connect_button.setText(tr("Disconnect") if r.state != "off" else tr("Connect"))
         self.backup_button.setEnabled(r.state == "online")
         on_server = [a for a in self.window.model.accounts if a.placement == "server"]
-        lines = [f"Accounts on the server: {len(on_server)}"]
+        lines = [tr("Accounts on the server: {}", len(on_server))]
         lines += [f"  {a.name or a.session}" for a in on_server[:10]]
-        lines.append(f"Jobs running there: {len(r.jobs)}")
+        lines.append(tr("Jobs running there: {}", len(r.jobs)))
         lines += [f"  {verb}" for verb in list(r.jobs.values())[:10]]
         self.overview.setPlainText("\n".join(lines))
 

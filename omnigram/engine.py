@@ -19,13 +19,15 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 
-from omnigram import ai, telegram, warmup, wire
-from omnigram.settings import Settings
+from omnigram import ai, limits, runs, telegram, warmup, wire
+from omnigram.i18n import tr
+from omnigram.optout import OptOut
+from omnigram.settings import Settings, read_text, write_private
 from omnigram.store import Account, Store
 
-# Long jobs that survive a restart (job kind = the key's part before "/"). One-shot jobs (a broadcast, invites,
-# forwarding) are not resumed: re-running them would repeat what they already did.
-PERSISTED = ("warmup", "autopilot", "funnel", "listen", "online", "bot")
+# Long jobs that survive a restart (job kind = the key's part before "/"). One-shot jobs (invites, forwarding) are not
+# resumed: re-running them would repeat what they already did. A broadcast's run file knows who was handled.
+PERSISTED = ("warmup", "autopilot", "funnel", "listen", "online", "broadcast", "bot")
 # Kinds that share the account's one live connection (telegram.Link), so they may run together.
 SHARED = ("chat", "autopilot")
 
@@ -36,7 +38,8 @@ OPS = frozenset({
     "resolve_join_requests", "dump", "schedule_post", "create_chat", "search_public", "account_stats",
     "stars_and_gifts", "listen", "send_many", "schedule_series", "post_now", "react", "comment_latest", "watch_react",
     "parse_participants", "check_numbers", "invite_users", "join", "boost", "view_stories", "forward", "clone_chat",
-    "report", "warmup_run", "dialogues", "online_keeper", "funnel_watch", "run_autopilot",
+    "report", "warmup_run", "dialogues", "online_keeper", "funnel_watch", "run_autopilot", "allowance",
+    "run_broadcast", "wrote_first",
 })
 
 
@@ -67,7 +70,12 @@ class Managed(wire.Marker):
     kind = "managed"
 
 
-wire.MARKERS.update({m.kind: m for m in (Emit, Progress, AIConfig, Managed)})
+class RunEvents(wire.Marker):
+    """A callback that publishes each event of a broadcast run as `run_event`, for windows that show it."""
+    kind = "run_events"
+
+
+wire.MARKERS.update({m.kind: m for m in (Emit, Progress, AIConfig, Managed, RunEvents)})
 
 
 class Busy(Exception):
@@ -127,6 +135,7 @@ class Engine:
         self.require_proxy = require_proxy
         self.store = Store(root)
         self.settings = settings or Settings(root / "settings.json")
+        self.opt_out = OptOut(root / "optout.json", lambda person: self.publish("opted_out", {"people": [person]}))
         self.jobs_dir = root / "jobs"
         self.jobs_dir.mkdir(exist_ok=True)
         self._accounts = accounts or self._own_accounts
@@ -202,8 +211,8 @@ class Engine:
                 if entry.get("admin"):
                     return ""
                 others = True
-        return ("Another of your accounts already answers in this group. Use Draft to reply from this one "
-                "yourself." if others else "")
+        return (tr("Another of your accounts already answers in this group. Use Draft to reply from this one "
+                   "yourself.") if others else "")
 
     def zone(self, account: Account):
         """The account's time zone for active hours: its proxy's exit-IP zone, else the zone of the computer that
@@ -214,18 +223,18 @@ class Engine:
 
     def check_proxy(self, account: Account):
         if self.require_proxy and not account.proxy:
-            raise ValueError(f"{account.name or account.session} has no proxy: accounts on a server need one "
-                             "(without it Telegram would see the server's IP)")
+            raise ValueError(tr("{} has no proxy: accounts on a server need one "
+                                "(without it Telegram would see the server's IP)", account.name or account.session))
 
     # ---- an account's files (moving it between a desktop and a server) -------------------------------------
 
     def account_files(self, session: str) -> dict[str, bytes]:
-        """Everything that belongs to one account, by data-relative path: its session, AI profile, saved jobs, and
-        the funnel files those jobs read."""
-        paths = [f"sessions/{session}.session", f"ai/{session}.json"]
+        """Everything that belongs to one account, by data-relative path: its session, AI profile, used allowance,
+        broadcast runs, saved jobs, and the funnel files those jobs read."""
+        paths = [f"sessions/{session}.session", f"ai/{session}.json", usage_path(session), *runs.files(self.root, session)]
         for job in self.jobs_dir.glob(f"*__{session}.json"):
             paths.append(f"jobs/{job.name}")
-            record = json.loads(job.read_text("utf-8"))
+            record = json.loads(read_text(job))
             paths += [v["v"] for v in _data_paths(record.get("args", []))]
         return {rel: (self.root / rel).read_bytes() for rel in dict.fromkeys(paths) if (self.root / rel).is_file()}
 
@@ -272,7 +281,7 @@ class Engine:
         self.check_proxy(account)
         credentials = self.credentials(account)
         if credentials is None:
-            raise ValueError("no api_id/api_hash: set them in Settings or import a session with its JSON")
+            raise ValueError(tr("no api_id/api_hash: set them in Settings or import a session with its JSON"))
 
         def fill(value):
             if isinstance(value, Emit):
@@ -283,12 +292,27 @@ class Engine:
                 return self.ai_config()
             if isinstance(value, Managed):
                 return self.managed_ids
+            if isinstance(value, RunEvents):
+                return lambda payload: self.publish("run_event", payload)
             return value
 
         args = [fill(a) for a in call.args]
         kwargs = {k: fill(v) for k, v in call.kwargs.items()}
         fn = getattr(telegram, call.name)
-        return fn(self.store.path(account), *credentials, account.proxy, *args, **kwargs)
+        return self._paced(account, fn(self.store.path(account), *credentials, account.proxy, *args, **kwargs))
+
+    async def _paced(self, account: Account, work):
+        """Run `work` under the account's limits (telegram.PACE) and the opt-out list. What a block or @SpamBot says about the account
+        meanwhile shows in the accounts table."""
+        def on_spam(result):
+            apply_result(account, "check_spam", result)
+            self.publish("account", {"account": account})
+
+        telegram.OPT_OUT.set(self.opt_out)
+        telegram.PACE.set(limits.Pace(self.settings, limits.Ledger(self.root / usage_path(account.session)),
+                                      warmup.zone(self.local_tz or str(self.settings.get("desktop_tz"))),
+                                      lambda result: self.on_main(lambda: on_spam(result))))
+        return await work
 
     def _progress(self, key: str, arg: int, value):
         job = self.jobs.get(key)
@@ -303,7 +327,7 @@ class Engine:
         """Why `session` can't open another client now ('' = free): a check, or a job other than kind `own` (the
         job whose dialog is opening; it must still open, to show Stop). Chat and autopilot share a connection."""
         if session in self.pending:
-            return "being checked"
+            return tr("being checked")
         for key, job in self.jobs.items():
             if job_session(key) != session or key == f"{own}/{session}":
                 continue
@@ -316,12 +340,16 @@ class Engine:
         """Run `work` (a Call, or any coroutine) as job `key` ('kind/session'). Its end is published as job_ended.
         Persisted kinds (PERSISTED) are saved to jobs/ until they end, and resumed by resume()."""
         if key in self.jobs:
-            raise Busy(f"{self.jobs[key].verb} is already running")
+            raise Busy(tr("{} is already running", self.jobs[key].verb))
         if persist is None:
             persist = isinstance(work, Call) and job_kind(key) in PERSISTED
         if persist and record is None:
             record = work.record(self.root)
-        coroutine = work.coroutine(key) if isinstance(work, Call) else work
+        if isinstance(work, Call):
+            coroutine = work.coroutine(key)
+        else:
+            account = self.account(job_session(key))  # None: the status bot
+            coroutine = self._paced(account, work) if account else work
         job = Job(key, verb, None, {"key": key, "verb": verb, **record} if persist else None)
         self.jobs[key] = job
         if job.record:
@@ -342,6 +370,11 @@ class Engine:
     def running(self, key: str) -> bool:
         return key in self.jobs
 
+    def active_runs(self) -> set[str]:
+        """The ids of the broadcast runs going on now."""
+        return {Path(path["v"]).stem for key, job in list(self.jobs.items()) if job_kind(key) == "broadcast" and job.record
+                for path in _data_paths(job.record["args"])}
+
     def _ended(self, job: Job):
         if self.jobs.get(job.key) is job:
             del self.jobs[job.key]
@@ -361,10 +394,7 @@ class Engine:
         return self.jobs_dir / (key.replace("/", "__") + ".json")
 
     def _save_record(self, job: Job):
-        path = self._record_path(job.key)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(job.record, ensure_ascii=False), "utf-8")
-        tmp.replace(path)
+        write_private(self._record_path(job.key), json.dumps(job.record, ensure_ascii=False))
 
     async def release(self, session: str, keep: bool = True):
         """Stop every job on `session` and wait until its session file is free (moving the account elsewhere).
@@ -396,22 +426,26 @@ class Engine:
         for path in sorted(self.store.warmup.glob("*.json")):
             try:
                 actions, targets, done = warmup.load(path)
-            except (OSError, ValueError, KeyError, TypeError):
+            except OSError:  # held by another program, not broken: the next start tries again
+                continue
+            except (ValueError, KeyError, TypeError):
                 path.unlink(missing_ok=True)
                 continue
             account = self.account(path.stem) or Account(path.stem)
             call = Call(self, account, "warmup_run", [actions, targets, Emit(), done, Progress(3)])
             key = f"warmup/{path.stem}"
-            record = {"key": key, "verb": f"warm-up [{account.name or account.session}]", **call.record(self.root)}
-            self._record_path(key).write_text(json.dumps(record, ensure_ascii=False), "utf-8")
+            record = {"key": key, "verb": tr("warm-up [{}]", account.name or account.session), **call.record(self.root)}
+            write_private(self._record_path(key), json.dumps(record, ensure_ascii=False))
             path.unlink()
 
     def saved_jobs(self) -> list[dict]:
         records = []
         for path in sorted(self.jobs_dir.glob("*.json")):
             try:
-                records.append(json.loads(path.read_text("utf-8")))
-            except (OSError, ValueError):
+                records.append(json.loads(read_text(path)))
+            except OSError:  # held by another program, not broken: the next start tries again
+                continue
+            except ValueError:
                 path.unlink(missing_ok=True)
         return records
 
@@ -434,8 +468,9 @@ class Engine:
             if not self.may_resume(account):
                 continue
             if not account.proxy:
-                self.log(f"◉ [{account.name or account.session}] {record['verb']} not resumed: no proxy "
-                         f"(assign one and restart, or start it again)", account.session)
+                self.log(tr("◉ [{}] {} not resumed: no proxy "
+                            "(assign one and restart, or start it again)", account.name or account.session, record['verb']),
+                         account.session)
                 continue
             try:
                 call = Call(self, account, record["fn"], wire.decode(record["args"], self.root),
@@ -444,9 +479,9 @@ class Engine:
                            record={k: record[k] for k in ("session", "fn", "args", "kwargs")})
                 resumed += 1
             except Exception as e:
-                self.log(f"✗ {record['verb']} not resumed: {type(e).__name__}: {e}", account.session)
+                self.log(tr("✗ {} not resumed: {}: {}", record['verb'], type(e).__name__, e), account.session)
         if resumed:
-            self.log(f"→ resumed {resumed} job(s)")
+            self.log(tr("→ resumed {} job(s)", resumed))
         return resumed
 
     def may_resume(self, account: Account) -> bool:
@@ -458,19 +493,19 @@ class Engine:
     def bot_ready(self) -> str:
         """'' when the bot can start, else why not."""
         if self.credentials() is None:
-            return "no api_id/api_hash"
+            return tr("no api_id/api_hash")
         if not self.settings.get("bot_token") or not str(self.settings.get("bot_owner")).isdigit():
-            return "set the status bot token and your user id first"
+            return tr("set the status bot token and your user id first")
         return ""
 
     def start_bot(self) -> Future:
         api_id, api_hash = self.credentials()
         s = self.settings
         if self.require_proxy and not s.get("bot_proxy"):
-            raise ValueError("the status bot needs a proxy on a server (Settings → Status bot proxy)")
+            raise ValueError(tr("the status bot needs a proxy on a server (Settings → Status bot proxy)"))
         coroutine = telegram.status_bot(api_id, api_hash, str(s.get("bot_token")), int(s.get("bot_owner")),
                                         self.bot_answer, str(s.get("bot_proxy")))
-        return self.start("bot", coroutine, "status bot", persist=True,
+        return self.start("bot", coroutine, tr("status bot"), persist=True,
                           record={"session": "", "fn": "bot", "args": [], "kwargs": {}})
 
     def _resume_bot(self, record: dict) -> int:
@@ -478,7 +513,7 @@ class Engine:
             self._record_path(record["key"]).unlink(missing_ok=True)
             return 0
         if not self.settings.get("bot_proxy"):
-            self.log("◉ status bot not resumed: no proxy (Settings → Status bot proxy)")
+            self.log(tr("◉ status bot not resumed: no proxy (Settings → Status bot proxy)"))
             return 0
         self.start_bot()
         return 1
@@ -506,9 +541,9 @@ class Engine:
                        and getattr(a, "placement", "local") == "local"]
             self.check(proxied)
             direct = sum(not a.proxy for a in accounts)
-            skipped = f" Skipped {direct} without a proxy (check those from the app)." if direct else ""
-            return f"Checking {len(proxied)} account(s).{skipped} Send /stats in a minute."
-        return "Omnigram status bot. Commands: /stats, /check"
+            skipped = tr(" Skipped {} without a proxy (check those from the app).", direct) if direct else ""
+            return tr("Checking {} account(s).{} Send /stats in a minute.", len(proxied), skipped)
+        return tr("Omnigram status bot. Commands: /stats, /check")
 
     # ---- one-shot checks (the bot's /check, and a server's Check) ------------------------------------------
 
@@ -529,7 +564,7 @@ class Engine:
             result = e
         line = apply_result(account, fn, result)
         failed = isinstance(result, Exception)
-        self.work[f"{verb} {'failed' if failed else 'ok'}"] += 1
+        self.work[tr("{} failed", tr(verb)) if failed else tr("{} ok", tr(verb))] += 1
         self.log(f"{'✗' if failed else '✓'} [{account.name or account.session}] {line}", account.session)
         self.publish("account", {"account": account})
 
@@ -540,20 +575,20 @@ class Engine:
         breakdown = lambda values: Counter(values).most_common()
         kinds = Counter(job_kind(key) for key in self.jobs)
         return [
-            ("Status", breakdown(a.status for a in accounts)),
-            ("Spam", breakdown(a.spam or "unchecked" for a in accounts)),
-            ("Geo", breakdown(a.geo or "unknown" for a in accounts)),
-            ("Folder", breakdown(a.folder or "none" for a in accounts)),
-            ("Proxy", breakdown("with proxy" if a.proxy else "without proxy" for a in accounts)),
-            ("Work this session", sorted(self.work.items()) + [
-                ("listeners running", kinds["listen"]),
-                ("long jobs running", len(self.jobs) - kinds["listen"] - kinds["bot"]),
-                ("status bot", "on" if "bot" in self.jobs else "off")]),
+            (tr("Status"), breakdown(tr(a.status) for a in accounts)),
+            (tr("Spam"), breakdown(tr(a.spam or "unchecked") for a in accounts)),
+            (tr("Geo"), breakdown(a.geo or tr("unknown") for a in accounts)),
+            (tr("Folder"), breakdown(a.folder or tr("none") for a in accounts)),
+            (tr("Proxy"), breakdown(tr("with proxy") if a.proxy else tr("without proxy") for a in accounts)),
+            (tr("Work this session"), sorted(self.work.items()) + [
+                (tr("listeners running"), kinds["listen"]),
+                (tr("long jobs running"), len(self.jobs) - kinds["listen"] - kinds["bot"]),
+                (tr("status bot"), tr("on") if "bot" in self.jobs else tr("off"))]),
         ]
 
     def summary_text(self, accounts: list[Account] | None = None) -> str:
         accounts = self.accounts() if accounts is None else accounts
-        return f"{len(accounts)} account(s)\n\n" + "\n\n".join(
+        return tr("{} account(s)\n\n", len(accounts)) + "\n\n".join(
             title + "\n" + "\n".join(f"  {label}: {value}" for label, value in rows)
             for title, rows in self.summary(accounts))
 
@@ -570,13 +605,18 @@ def _data_paths(value):
             yield from _data_paths(v)
 
 
+def usage_path(session: str) -> str:
+    return f"usage/{session}.json"
+
+
 def account_file_path(session: str, rel: str) -> str:
     """`rel` if it is one of `session`'s own files (see Engine.account_files); raises otherwise, so a peer can't
     write anywhere else in the data folder."""
     parts = rel.split("/")
     ok = (len(parts) == 2 and ".." not in parts and "\\" not in rel and (
-        rel in (f"sessions/{session}.session", f"ai/{session}.json")
+        rel in (f"sessions/{session}.session", f"ai/{session}.json", usage_path(session))
         or (parts[0] == "jobs" and parts[1].endswith(f"__{session}.json"))
+        or (parts[0] == "runs" and runs.is_file_of(session, parts[1]))
         or (parts[0] == "funnels" and parts[1].endswith(".json") and not parts[1].startswith("."))))
     if not ok:
         raise ValueError(f"not a file of account {session}: {rel!r}")
@@ -588,14 +628,15 @@ def apply_result(account: Account, fn: str, result) -> str:
     if fn == "check_spam":
         if isinstance(result, Exception):
             return f"{type(result).__name__}: {result}"
-        account.spam = result["spam"]
-        return f"{result['spam']} — {result.get('spam_detail', '')}"
+        if (account.spam, result["spam"]) != ("limited", "unknown"):  # no clear answer doesn't lift a known limit
+            account.spam = result["spam"]
+        return f"{tr(result['spam'])} — {result.get('spam_detail', '')}"
     if isinstance(result, telegram.NotAuthorized) or getattr(result, "kind", "") == "NotAuthorized":
         account.status = "dead"
-        return "not authorized"
+        return tr("not authorized")
     if isinstance(result, Exception):
         account.status = "error"
         return f"{type(result).__name__}: {result}"
     for key, value in result.items():
         setattr(account, key, value)
-    return f"→ {account.status}"
+    return tr(f"→ {account.status}")

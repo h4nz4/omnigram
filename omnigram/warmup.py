@@ -19,6 +19,9 @@ from pathlib import Path
 from random import Random
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from omnigram.i18n import tr
+from omnigram.settings import read_text, write_private
+
 # Kinds ``telegram._warmup_step`` knows how to perform; keep in sync.
 ACTIONS = ("read", "view", "react", "join", "online", "pause")
 # Several accounts at once never share a channel: those kinds need the operator's channel list, and many
@@ -46,12 +49,12 @@ def warmup_plan(days: int, per_day: int, *, ramp: bool = False, kinds: Sequence[
     account does not act like a seasoned one on day one.
     """
     if days < 1:
-        raise ValueError("days must be >= 1")
+        raise ValueError(tr("days must be >= 1"))
     if per_day < 1:
-        raise ValueError("per_day must be >= 1")
+        raise ValueError(tr("per_day must be >= 1"))
     kinds = list(kinds) if kinds is not None else list(ACTIONS)
     if not kinds:
-        raise ValueError("kinds must not be empty")
+        raise ValueError(tr("kinds must not be empty"))
     rng = seed or Random()
     plan: list[Action] = []
     for day in range(days):
@@ -74,9 +77,9 @@ def schedule(plan: Sequence[Action], now: datetime, tz: tzinfo | None, *, window
     """
     start, end = window
     if end <= start:
-        raise ValueError("the active-hours window must end after it starts")
+        raise ValueError(tr("the active-hours window must end after it starts"))
     if min_gap < MIN_GAP:
-        raise ValueError(f"min_gap must be >= {MIN_GAP} s")
+        raise ValueError(tr("min_gap must be >= {} s", MIN_GAP))
     rng = seed or Random()
     local_now = now.astimezone(tz)
     first = local_now.date() + timedelta(days=local_now.time() >= end)
@@ -112,12 +115,9 @@ def per_day(plan: Sequence[Action]) -> dict[int, int]:
 # ---- run state, so a multi-day warm-up survives an app restart ------------------------------------
 
 def save(path: Path, actions: Sequence[Action], targets: Sequence[str], done: int):
-    tmp = path.with_suffix(".tmp")  # write-then-rename: a crash never leaves a truncated file
-    tmp.write_text(json.dumps({"actions": [asdict(a) for a in actions], "targets": list(targets), "done": done}),
-                   "utf-8")
-    tmp.replace(path)
+    write_private(path, json.dumps({"actions": [asdict(a) for a in actions], "targets": list(targets), "done": done}))
 
 
 def load(path: Path) -> tuple[list[Action], list[str], int]:
-    data = json.loads(path.read_text("utf-8"))
+    data = json.loads(read_text(path))
     return [Action(**a) for a in data["actions"]], data["targets"], data["done"]

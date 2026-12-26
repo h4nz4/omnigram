@@ -10,9 +10,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from omnigram import ai, chat, engine, settings, telegram, warmup, wire
+from omnigram import ai, chat, engine, funnel, settings, store, telegram, warmup, wire
 from omnigram.engine import AIConfig, Call, Emit, Engine, Progress
 from omnigram.store import Account
+from omnigram.template_store import TemplateStore
 
 telegram.start()
 PROXIED = "socks5://h:1080"
@@ -71,6 +72,45 @@ def test_settings_survive_a_restart_and_are_owner_only(tmp_path):
     if os.name == "posix":
         assert (tmp_path / "settings.json").stat().st_mode & 0o777 == 0o600
     assert not list(tmp_path.glob("*.tmp"))
+
+
+SAVES = {
+    "settings": lambda path: settings.Settings(path).set("a", 1),
+    "accounts and proxies": lambda path: store._write_json(path, {"a": 1}),
+    "AI profile": lambda path: ai.ProfileStore.update(path, lambda s: s.defaults.update(about_me="me")),
+    "templates": lambda path: TemplateStore(path).upsert("a", "b"),
+    "funnel": lambda path: funnel.save(path, funnel.Funnel("f"), {}),
+    "warm-up": lambda path: warmup.save(path, [], [], 0),
+}
+
+
+@pytest.mark.parametrize("save", SAVES.values(), ids=SAVES)
+def test_a_save_waits_for_a_program_that_has_the_file_open(tmp_path, save):
+    path = tmp_path / "x.json"
+    path.write_text("{}", "utf-8")
+    held = open(path)  # on Windows this makes replacing the file fail
+    threading.Timer(0.2, held.close).start()
+    save(path)
+    assert path.read_text("utf-8") != "{}"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_a_file_that_cannot_be_opened_is_not_treated_as_broken(tmp_path, eng, monkeypatch):
+    job, old, templates = eng.jobs_dir / "online__a.json", eng.store.warmup / "a.json", tmp_path / "templates.json"
+    for path in (job, old, templates):
+        path.write_text('{"keep": "me"}', "utf-8")
+
+    def locked(self, *args, **kwargs):
+        raise PermissionError(13, "in use")
+
+    monkeypatch.setattr(settings.time, "sleep", lambda s: None)
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", locked)
+        assert eng.saved_jobs() == []
+        eng.migrate_warmups()
+        with pytest.raises(PermissionError):
+            TemplateStore(templates).upsert("new", "text")
+    assert all(path.read_text("utf-8") == '{"keep": "me"}' for path in (job, old, templates))
 
 
 def test_migration_moves_qsettings_once_and_deletes_them_there(tmp_path):
@@ -188,6 +228,37 @@ def fake_ops(monkeypatch):
     return seen
 
 
+def test_a_block_marks_the_account_limited(eng, monkeypatch):
+    """In a job, in a call a window waits for, and in work that carries on (a funnel)."""
+    from telethon import errors
+
+    async def blocked_job(session, api_id, api_hash, proxy, *args):
+        raise telegram.blocked(errors.PeerFloodError(None))
+
+    async def carries_on(session, api_id, api_hash, proxy, *args):
+        telegram.blocked(errors.PeerFloodError(None))
+
+    monkeypatch.setattr(telegram, "send_many", blocked_job)
+    monkeypatch.setattr(telegram, "react", blocked_job)
+    monkeypatch.setattr(telegram, "funnel_watch", carries_on)
+    a, b = eng.account("a"), eng.account("b")
+    eng.start("broadcast/a", eng.call(a, "send_many"), "broadcast")
+    wait_for(lambda: ended(eng, "broadcast/a"))
+    assert a.spam == "limited" and b.spam == ""
+    assert ("account", {"account": a}) in eng.events  # the table and the server's desktops follow
+    end = ended(eng, "broadcast/a")[0]
+    assert end["outcome"] == "failed" and "@SpamBot" in end["detail"]
+
+    a.spam = ""
+    with pytest.raises(telegram.Blocked):
+        asyncio.run_coroutine_threadsafe(eng.call(a, "react").coroutine(), telegram.LOOP).result(5)
+    assert a.spam == "limited"
+
+    eng.start("funnel/b", eng.call(b, "funnel_watch"), "funnel")
+    wait_for(lambda: ended(eng, "funnel/b"))
+    assert b.spam == "limited"
+
+
 def test_a_long_job_is_saved_while_it_runs_and_removed_when_stopped(eng, fake_ops):
     a = eng.account("a")
     eng.start("online/a", eng.call(a, "online_keeper", 30, Emit()), "keeping online")
@@ -242,7 +313,7 @@ def test_warmup_progress_is_saved_so_a_resume_continues_from_there(tmp_path, eng
     a = eng.account("a")
     eng.start("warmup/a", eng.call(a, "warmup_run", [], [], Emit(), 3, Progress(3)), "warm-up")
     assert fake_ops["started"].wait(5)
-    wait_for(lambda: json.loads((eng.jobs_dir / "warmup__a.json").read_text("utf-8"))["args"][3] == 5)
+    wait_for(lambda: json.loads(settings.read_text(eng.jobs_dir / "warmup__a.json"))["args"][3] == 5)
     eng.shutdown()
     wait_for(lambda: ended(eng, "warmup/a"))
     fake_ops["started"].clear()

@@ -13,8 +13,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
-    QDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -27,7 +27,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from omnigram import randomizer, telegram, warmup
+from omnigram import randomizer, telegram, theme, warmup
+from omnigram.i18n import tr
 from omnigram.store import Account
 
 
@@ -38,12 +39,12 @@ def plan_summary(plan) -> str:
     """One-line preview of a scheduled warm-up: action count, day count, per-day range, when it ends
     (in this computer's local time)."""
     if not plan:
-        return "no actions"
+        return tr("no actions")
     counts = warmup.per_day(plan)
     days = len(counts)
-    span = f"{min(counts.values())}–{max(counts.values())}/day" if days > 1 else f"{len(plan)}/day"
+    span = tr("{}–{}/day", min(counts.values()), max(counts.values())) if days > 1 else tr("{}/day", len(plan))
     ends = datetime.fromtimestamp(max(a.at for a in plan))
-    return f"{len(plan)} actions over {days} day(s) ({span}) · ends {ends:%a %d %b %H:%M}"
+    return tr("{} actions over {} day(s) ({}) · ends {:%a %d %b %H:%M}", len(plan), days, span, ends)
 
 
 def partner_config(partner: Account, fallback: tuple) -> dict:
@@ -79,7 +80,7 @@ def name_pairs(assignment: dict[int, str]) -> list[tuple[str, str]]:
 
 # ---- dialogs --------------------------------------------------------------------------------------
 
-class WarmupDialog(QDialog):
+class WarmupDialog(theme.Dialog):
     """Own-presence actions (read/view/react/join/online/pause) spread over days, inside active hours.
 
     Works on one account or many. With several, every account gets its own random plan in its own
@@ -90,51 +91,52 @@ class WarmupDialog(QDialog):
         super().__init__(window)
         self.window, self.accounts = window, accounts
         self.bulk = len(accounts) > 1
-        who = f"{len(accounts)} accounts" if self.bulk else accounts[0].name or accounts[0].session
-        self.setWindowTitle(f"Warm-up — {who}")
+        who = tr("{} accounts", len(accounts)) if self.bulk else accounts[0].name or accounts[0].session
+        self.setWindowTitle(tr("Warm-up — {}", who))
         self.setMinimumWidth(480)
 
-        self.days = QSpinBox(minimum=1, maximum=90, value=7, suffix=" day(s)")
-        self.per_day = QSpinBox(minimum=1, maximum=100, value=10, suffix=" /day")
-        self.ramp = QCheckBox("Ramp up: day one runs at 40% of the target", checked=True)
+        self.days = QSpinBox(minimum=1, maximum=90, value=7, suffix=tr(" day(s)"))
+        self.per_day = QSpinBox(minimum=1, maximum=100, value=10, suffix=tr(" /day"))
+        self.ramp = QCheckBox(tr("Ramp up: day one runs at 40% of the target"), checked=True)
         self.window_start = QTimeEdit(QTime(warmup.WINDOW[0].hour, 0), displayFormat="HH:mm")
         self.window_end = QTimeEdit(QTime(warmup.WINDOW[1].hour, 0), displayFormat="HH:mm")
         hours = QHBoxLayout()
         hours.addWidget(self.window_start)
-        hours.addWidget(QLabel("to"))
+        hours.addWidget(QLabel(tr("to")))
         hours.addWidget(self.window_end)
         hours.addStretch()
-        self.min_gap = QSpinBox(minimum=warmup.MIN_GAP, maximum=86400, value=60, suffix=" s")
-        self.kinds = {kind: QCheckBox(kind, checked=True)
+        self.min_gap = QSpinBox(minimum=warmup.MIN_GAP, maximum=86400, value=60, suffix=tr(" s"))
+        self.kinds = {kind: QCheckBox(tr(kind), checked=True)
                       for kind in (warmup.BULK_ACTIONS if self.bulk else warmup.ACTIONS)}
-        kind_row = QHBoxLayout()
-        for box in self.kinds.values():
-            kind_row.addWidget(box)
-        kind_row.addStretch()
-        self.targets = QPlainTextEdit(placeholderText="@channel or t.me/... for view · react · join, one per line")
+        kind_row = QGridLayout(horizontalSpacing=28, verticalSpacing=8)
+        for i, box in enumerate(self.kinds.values()):
+            kind_row.addWidget(box, i // 3, i % 3)
+        kind_row.setColumnStretch(3, 1)
+        self.targets = QPlainTextEdit(placeholderText=tr(
+            "@channel or t.me/... for view · react · join, one per line"))
         self.targets.setFixedHeight(70)
         self.preview = QLabel(objectName="muted")
         self.toggle = QPushButton(objectName="primary")
         self.toggle.clicked.connect(self.on_toggle)
 
         form = QFormLayout()
-        form.addRow("Days", self.days)
-        form.addRow("Actions per day", self.per_day)
+        form.addRow(tr("Days"), self.days)
+        form.addRow(tr("Actions per day"), self.per_day)
         form.addRow(self.ramp)
-        form.addRow("Active hours", hours)
-        form.addRow("Min gap between actions", self.min_gap)
-        form.addRow("Kinds", kind_row)
+        form.addRow(tr("Active hours"), hours)
+        form.addRow(tr("Min gap between actions"), self.min_gap)
+        form.addRow(tr("Kinds"), kind_row)
         if self.bulk:
-            note = ("Each account gets its own plan and only touches its own presence (read its dialogs, go "
-                    "online). Viewing, reacting and joining need a channel list, so they are single-account only.")
+            note = (tr("Each account gets its own plan and only touches its own presence (read its dialogs, go "
+                       "online). Viewing, reacting and joining need a channel list, so they are single-account only."))
         else:
-            form.addRow("Channels to view/react/join", self.targets)
-            note = ("Only this account is touched: it reads, views and reacts to chats it already reads, "
-                    "and joins the links you list.")
-        form.addRow(QLabel(note + " Active hours follow each account's proxy exit-IP timezone (Proxies → "
-                                  "Geo all); without one, this computer's time. A restart resumes the run.",
+            form.addRow(tr("Channels to view/react/join"), self.targets)
+            note = (tr("Only this account is touched: it reads, views and reacts to chats it already reads, "
+                       "and joins the links you list."))
+        form.addRow(QLabel(note + tr(" Active hours follow each account's proxy exit-IP timezone (Proxies → "
+                                     "Geo all); without one, this computer's time. A restart resumes the run."),
                            objectName="muted", wordWrap=True))
-        form.addRow("Plan", self.preview)
+        form.addRow(tr("Plan"), self.preview)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.toggle)
@@ -158,7 +160,7 @@ class WarmupDialog(QDialog):
 
     def refresh_preview(self):
         try:
-            text = plan_summary(self.plan()) + (" · each account" if self.bulk else "")
+            text = plan_summary(self.plan()) + (tr(" · each account") if self.bulk else "")
         except ValueError as e:
             text = f"✗ {e}"
         self.preview.setText(text)
@@ -168,8 +170,8 @@ class WarmupDialog(QDialog):
 
     def refresh(self):
         running = self.running()
-        self.toggle.setText(f"Stop ({len(running)} running)" if self.bulk and running
-                            else "Stop" if running else "Start")
+        self.toggle.setText(tr("Stop ({} running)", len(running)) if self.bulk and running
+                            else tr("Stop") if running else tr("Start"))
         for widget in (self.days, self.per_day, self.ramp, self.window_start, self.window_end, self.min_gap,
                        self.targets, *self.kinds.values()):
             widget.setEnabled(not running)
@@ -183,13 +185,14 @@ class WarmupDialog(QDialog):
         try:
             self.plan()
         except ValueError as e:
-            QMessageBox.warning(self, "Warm-up", str(e))
+            QMessageBox.warning(self, tr("Warm-up"), str(e))
             return
         if self.window.credentials() is None:
             return
         free = [a for a in self.accounts if not self.window.busy(a)]
         if not free:
-            QMessageBox.warning(self, "Warm-up", "Those accounts are busy (being checked, running a job, or listening).")
+            QMessageBox.warning(self, tr("Warm-up"),
+                                tr("Those accounts are busy (being checked, running a job, or listening)."))
             return
         allowed = self.window.allow_connect(free)
         if not allowed:
@@ -200,19 +203,19 @@ class WarmupDialog(QDialog):
         for account in allowed:
             self.window.start_warmup(account, self.plan(warmup.zone(zones.get(account.proxy, ""))), targets)
         skipped = len(self.accounts) - len(allowed)
-        self.window.log(f"→ warm-up started on {len(allowed)} account(s)"
-                        + (f", skipped {skipped} busy or without a proxy" if skipped else ""))
+        self.window.log(tr("→ warm-up started on {} account(s)", len(allowed))
+                        + (tr(", skipped {} busy or without a proxy", skipped) if skipped else ""))
         self.refresh()
 
 
-class DialoguesDialog(QDialog):
+class DialoguesDialog(theme.Dialog):
     """A scripted exchange between two of the operator's own accounts, alternating opening and reply."""
 
     def __init__(self, window, account: Account):
         super().__init__(window)
         self.window, self.account = window, account
         self.key = f"dialogues/{account.session}"
-        self.setWindowTitle(f"Dialogues — {account.name or account.session}")
+        self.setWindowTitle(tr("Dialogues — {}", account.name or account.session))
         self.setMinimumWidth(460)
 
         self.partner = QComboBox()
@@ -220,24 +223,24 @@ class DialoguesDialog(QDialog):
             if other.session != account.session:
                 self.partner.addItem(other.name or other.session, other)
         if not self.partner.count():
-            self.partner.addItem("No other account imported", None)
-        self.opening = QPlainTextEdit(placeholderText="opening line; {round} is filled in per round")
+            self.partner.addItem(tr("No other account imported"), None)
+        self.opening = QPlainTextEdit(placeholderText=tr("opening line; {round} is filled in per round"))
         self.opening.setFixedHeight(70)
-        self.reply = QPlainTextEdit(placeholderText="the partner's reply; {round} works here too")
+        self.reply = QPlainTextEdit(placeholderText=tr("the partner's reply; {round} works here too"))
         self.reply.setFixedHeight(70)
         self.rounds = QSpinBox(minimum=1, maximum=100, value=5)
-        self.pause = QSpinBox(minimum=1, maximum=3600, value=30, suffix=" s")
+        self.pause = QSpinBox(minimum=1, maximum=3600, value=30, suffix=tr(" s"))
         self.toggle = QPushButton(objectName="primary")
         self.toggle.clicked.connect(self.on_toggle)
 
         form = QFormLayout()
-        form.addRow("Partner account", self.partner)
-        form.addRow("Opening line", self.opening)
-        form.addRow("Reply", self.reply)
-        form.addRow("Rounds", self.rounds)
-        form.addRow("Pause between messages", self.pause)
-        form.addRow(QLabel("The exchange is only between your own accounts — the opening and reply alternate "
-                           "between this account and the partner; nobody else is contacted.", objectName="muted"))
+        form.addRow(tr("Partner account"), self.partner)
+        form.addRow(tr("Opening line"), self.opening)
+        form.addRow(tr("Reply"), self.reply)
+        form.addRow(tr("Rounds"), self.rounds)
+        form.addRow(tr("Pause between messages"), self.pause)
+        form.addRow(QLabel(tr("The exchange is only between your own accounts — the opening and reply alternate "
+                              "between this account and the partner; nobody else is contacted."), objectName="muted"))
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.toggle)
@@ -245,7 +248,7 @@ class DialoguesDialog(QDialog):
 
     def refresh(self):
         running = self.window.task_running(self.key)
-        self.toggle.setText("Stop" if running else "Start")
+        self.toggle.setText(tr("Stop") if running else tr("Start"))
         for widget in (self.partner, self.opening, self.reply, self.rounds, self.pause):
             widget.setEnabled(not running)
 
@@ -257,43 +260,43 @@ class DialoguesDialog(QDialog):
         partner = self.partner.currentData()
         opening, reply = self.opening.toPlainText().strip(), self.reply.toPlainText().strip()
         if partner is None:
-            QMessageBox.warning(self, "Dialogues", "Import a second account to talk to.")
+            QMessageBox.warning(self, tr("Dialogues"), tr("Import a second account to talk to."))
             return
         if not opening or not reply:
-            QMessageBox.warning(self, "Dialogues", "Write both the opening line and the reply.")
+            QMessageBox.warning(self, tr("Dialogues"), tr("Write both the opening line and the reply."))
             return
         # The partner connects too: its session must be free, and its own proxy (or the user's OK) applies.
         if self.window.busy(partner):
-            QMessageBox.warning(self, "Dialogues", "The partner account is busy (being checked, running a job, "
-                                                   "or listening).")
+            QMessageBox.warning(self, tr("Dialogues"), tr("The partner account is busy (being checked, running a job, "
+                                                      "or listening)."))
             return
         if not self.window.allow_connect([partner]):
             return
         cfg = partner_config(partner, (self.window.store.path(partner), *self.window.credentials(self.account)))
         self.window.start_task(self.key, self.window.call(self.account, telegram.dialogues, cfg, opening, reply,
                                                           self.rounds.value(), float(self.pause.value()),
-                                                          self.window.emitter(self.account)), "dialogues")
+                                                          self.window.emitter(self.account)), tr("dialogues"))
         self.refresh()
 
 
-class OnlineKeeperDialog(QDialog):
+class OnlineKeeperDialog(theme.Dialog):
     """Keep one account's online flag fresh for a chosen number of minutes."""
 
     def __init__(self, window, account: Account):
         super().__init__(window)
         self.window, self.account = window, account
         self.key = f"online/{account.session}"
-        self.setWindowTitle(f"Online keeper — {account.name or account.session}")
+        self.setWindowTitle(tr("Online keeper — {}", account.name or account.session))
         self.setMinimumWidth(380)
 
-        self.minutes = QSpinBox(minimum=1, maximum=1440, value=60, suffix=" min")
+        self.minutes = QSpinBox(minimum=1, maximum=1440, value=60, suffix=tr(" min"))
         self.toggle = QPushButton(objectName="primary")
         self.toggle.clicked.connect(self.on_toggle)
 
         form = QFormLayout()
-        form.addRow("Keep online for", self.minutes)
-        form.addRow(QLabel("Telegram shows the account as online only while this runs; it goes offline when "
-                           "you stop it or the time is up.", objectName="muted"))
+        form.addRow(tr("Keep online for"), self.minutes)
+        form.addRow(QLabel(tr("Telegram shows the account as online only while this runs; it goes offline when "
+                              "you stop it or the time is up."), objectName="muted"))
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.toggle)
@@ -301,7 +304,7 @@ class OnlineKeeperDialog(QDialog):
 
     def refresh(self):
         running = self.window.task_running(self.key)
-        self.toggle.setText("Stop" if running else "Start")
+        self.toggle.setText(tr("Stop") if running else tr("Start"))
         self.minutes.setEnabled(not running)
 
     def on_toggle(self):
@@ -310,29 +313,29 @@ class OnlineKeeperDialog(QDialog):
             self.refresh()
             return
         self.window.start_task(self.key, self.window.call(self.account, telegram.online_keeper, self.minutes.value(),
-                                                          self.window.emitter(self.account)), "keeping online")
+                                                          self.window.emitter(self.account)), tr("keeping online"))
         self.refresh()
 
 
-class RandomizerDialog(QDialog):
+class RandomizerDialog(theme.Dialog):
     """Assign names from the operator's own list to a batch of the operator's own accounts."""
 
     def __init__(self, window, accounts: list[Account]):
         super().__init__(window)
         self.window, self.accounts = window, accounts
-        self.setWindowTitle(f"Randomize names — {len(accounts)} account(s)")
+        self.setWindowTitle(tr("Randomize names — {} account(s)", len(accounts)))
         self.setMinimumSize(560, 460)
 
-        self.names = QPlainTextEdit(placeholderText="one full name per line; when the list runs out, names repeat")
+        self.names = QPlainTextEdit(placeholderText=tr("one full name per line; when the list runs out, names repeat"))
         self.names.setFixedHeight(110)
-        self.bio = QCheckBox("Also set a random bio")
-        self.preview_button = QPushButton("Preview")
+        self.bio = QCheckBox(tr("Also set a random bio"))
+        self.preview_button = QPushButton(tr("Preview"))
         self.preview_button.clicked.connect(self.on_preview)
         self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Account", "New name"])
+        self.table.setHorizontalHeaderLabels([tr("Account"), tr("New name")])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setStretchLastSection(True)
-        self.apply = QPushButton("Apply", objectName="primary", enabled=False)
+        self.apply = QPushButton(tr("Apply"), objectName="primary", enabled=False)
         self.apply.clicked.connect(self.on_apply)
         self._pairs: list[tuple[str, str]] = []
         self.queue: list[tuple[Account, tuple[str, str]]] = []
@@ -345,7 +348,7 @@ class RandomizerDialog(QDialog):
         layout.addWidget(self.names)
         layout.addLayout(row)
         layout.addWidget(self.table)
-        layout.addWidget(QLabel("Names come from your own list and only your accounts are updated.",
+        layout.addWidget(QLabel(tr("Names come from your own list and only your accounts are updated."),
                                 objectName="muted"))
         layout.addWidget(self.apply)
 
@@ -375,7 +378,7 @@ class RandomizerDialog(QDialog):
             return
         self.apply.setEnabled(False)
         self.preview_button.setEnabled(False)
-        self.window.log(f"→ randomizing {len(self.queue)} account(s)")
+        self.window.log(tr("→ randomizing {} account(s)", len(self.queue)))
         self.next_account()
 
     def next_account(self):
@@ -383,7 +386,7 @@ class RandomizerDialog(QDialog):
             self.apply.setEnabled(True)
             self.preview_button.setEnabled(True)
             self.window.changed()  # one save/recompute for the whole batch, never per account
-            self.window.log("✓ randomizer finished")
+            self.window.log(tr("✓ randomizer finished"))
             return
         account, (first, last) = self.queue.pop(0)
         fields = {"first_name": first, "last_name": last}

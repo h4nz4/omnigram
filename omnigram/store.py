@@ -5,6 +5,8 @@ from pathlib import Path
 
 import phonenumbers
 
+from omnigram.settings import read_text, write_private
+
 
 @dataclass
 class Account:
@@ -46,9 +48,7 @@ class Proxy:
 
 
 def _write_json(path: Path, data):
-    tmp = path.with_suffix(".tmp")  # write-then-rename so a crash never truncates the file
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
-    tmp.replace(path)
+    write_private(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 class Store:
@@ -67,7 +67,7 @@ class Store:
         return self.sessions / f"{account.session}.session"
 
     def load(self) -> list[Account]:
-        meta = json.loads(self.meta.read_text("utf-8")) if self.meta.exists() else {}
+        meta = json.loads(read_text(self.meta)) if self.meta.exists() else {}
         return [
             Account(p.stem, **{k: v for k, v in meta.get(p.stem, {}).items() if k in _STORED})
             for p in sorted(self.sessions.glob("*.session"))
@@ -77,7 +77,7 @@ class Store:
         _write_json(self.meta, {a.session: {k: v for k, v in asdict(a).items() if k in _STORED} for a in accounts})
 
     def load_proxies(self) -> list[Proxy]:
-        return [Proxy(**row) for row in json.loads(self.proxies.read_text("utf-8"))] if self.proxies.exists() else []
+        return [Proxy(**row) for row in json.loads(read_text(self.proxies))] if self.proxies.exists() else []
 
     def save_proxies(self, pool: list[Proxy]):
         _write_json(self.proxies, [asdict(p) for p in pool])

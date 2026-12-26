@@ -15,6 +15,8 @@ import re
 from collections.abc import Iterable
 from random import Random
 
+from omnigram.i18n import tr
+
 _KNOWN = {"first_name", "last_name", "name", "username", "phone", "id"}
 
 # {name} — a plain variable.
@@ -41,11 +43,11 @@ def validate(template: str) -> list[str]:
     opens = template.count("{")
     closes = template.count("}")
     if opens != closes:
-        errors.append(f"unbalanced braces: {opens} '{{' vs {closes} '}}'")
+        errors.append(tr("unbalanced braces: {} '{{' vs {} '}}'", opens, closes))
     for m in _RAND.finditer(template):
         alternatives = [a.strip() for a in m.group(2).split("|")]
         if not any(alternatives):
-            errors.append(f"empty {{rand: ...}}: '{m.group(0)}'")
+            errors.append(tr("empty {{rand: ...}}: '{}'", m.group(0)))
     return errors
 
 
@@ -61,7 +63,9 @@ def _replace_vars(template: str, context: dict | None) -> str:
         return template
     def sub(m: re.Match) -> str:
         name = m.group(1)
-        return str(context[name]) if name in context and context[name] not in (None, "") else m.group(0)
+        if name not in context:
+            return m.group(0)
+        return "" if context[name] is None else str(context[name])  # no last name: nobody wants to read "{last_name}"
     return _VAR.sub(sub, template)
 
 

@@ -23,12 +23,14 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 import aiohttp
 
-from omnigram import ai, telegram, wire
+from omnigram import ai, i18n, runs, telegram, wire
 from omnigram.engine import Call, Engine
-from omnigram.server import META_FIELDS, decode_files, encode_files
+from omnigram.i18n import tr
+from omnigram.server import API, META_FIELDS, decode_files, encode_files
 from omnigram.store import Account
 
 RECONNECT = (2, 5, 10, 20, 30, 60)  # seconds between reconnect attempts; the last repeats
@@ -95,7 +97,7 @@ def _run(args: list[str], stdin: bytes | None = None, timeout: float = 300) -> s
     done = subprocess.run(args, input=stdin, capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
     if done.returncode != 0:
         error = done.stderr.decode("utf-8", "replace").strip() or done.stdout.decode("utf-8", "replace").strip()
-        raise RemoteError(error or f"{Path(args[0]).name} failed ({done.returncode})")
+        raise RemoteError(error or tr("{} failed ({})", Path(args[0]).name, done.returncode))
     return done.stdout.decode("utf-8", "replace")
 
 
@@ -133,7 +135,8 @@ class SSH:
         lines = [line for line in _run(["ssh-keyscan", "-p", str(self.config.port), "-T", "10", self.config.host],
                                        timeout=30).splitlines() if line and not line.startswith("#")]
         if not lines:
-            raise RemoteError(f"{self.config.host} didn't show an SSH host key (is port {self.config.port} right?)")
+            raise RemoteError(tr("{} didn't show an SSH host key (is port {} right?)",
+                                 self.config.host, self.config.port))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "keys"
             path.write_text("\n".join(lines) + "\n", "utf-8")
@@ -167,7 +170,7 @@ def find_wheel(work: Path) -> Path:
         return wheels[-1]
     project = Path(__file__).resolve().parent.parent
     if not (project / "pyproject.toml").exists():
-        raise RemoteError("this build carries no server package (server/omnigram-*.whl)")
+        raise RemoteError(tr("this build carries no server package (server/omnigram-*.whl)"))
     work.mkdir(parents=True, exist_ok=True)
     for old in work.glob("omnigram-*.whl"):
         old.unlink()
@@ -178,31 +181,31 @@ def find_wheel(work: Path) -> Path:
 async def install(ssh: SSH, wheel: Path, step) -> str:
     """Install (or update) the server over SSH; `step(text)` reports progress. Returns the API socket's path.
     Stops at the first failing step with the server's own error, before changing anything if systemd is missing."""
-    step("Checking the server…")
+    step(tr("Checking the server…"))
     facts = (await ssh.run('echo "$HOME"; uname -sm; test -d /run/systemd/system && echo systemd || echo none'))
     home, system, init = (facts.strip().splitlines() + ["", "", ""])[:3]
     if not system.startswith("Linux"):
-        raise RemoteError(f"the server runs {system or 'an unknown system'}; Omnigram's server needs Linux")
+        raise RemoteError(tr("the server runs {}; Omnigram's server needs Linux", system or tr('an unknown system')))
     if init != "systemd":
-        raise RemoteError("systemd is required on the server (nothing was changed)")
-    step("Installing uv (if missing)…")
+        raise RemoteError(tr("systemd is required on the server (nothing was changed)"))
+    step(tr("Installing uv (if missing)…"))
     await ssh.run('command -v uv >/dev/null || test -x "$HOME/.local/bin/uv" || '
                   '(curl -LsSf https://astral.sh/uv/install.sh | sh) >/dev/null', timeout=600)
-    step(f"Copying {wheel.name}…")
+    step(tr("Copying {}…", wheel.name))
     await ssh.run('mkdir -p "$HOME/.cache/omnigram"')
     await ssh.copy(wheel, f".cache/omnigram/{wheel.name}")
-    step("Installing Omnigram (without the desktop GUI)…")
+    step(tr("Installing Omnigram (without the desktop GUI)…"))
     await ssh.run(f'"$HOME/.local/bin/uv" tool install --force --python 3.13 "$HOME/.cache/omnigram/{wheel.name}"',
                   timeout=900)
-    step("Setting up the service…")
+    step(tr("Setting up the service…"))
     await ssh.run('mkdir -p "$HOME/.config/systemd/user" && cat > "$HOME/.config/systemd/user/omnigram.service"',
                   stdin=UNIT.encode())
     try:
         await ssh.run('loginctl enable-linger "$(id -un)"')
     except RemoteError as e:  # it still runs while you're logged in; say what to do about the rest
-        step(f"⚠ Couldn't keep it running after logout ({e}). Ask the server's admin to run "
-             f"`sudo loginctl enable-linger {ssh.config.user}`.")
-    step("Starting it…")
+        step(tr("⚠ Couldn't keep it running after logout ({}). Ask the server's admin to run "
+                "`sudo loginctl enable-linger {}`.", e, ssh.config.user))
+    step(tr("Starting it…"))
     await ssh.run("systemctl --user daemon-reload && systemctl --user enable omnigram >/dev/null 2>&1 && "
                   "systemctl --user restart omnigram")
     return f"{home.rstrip('/')}/.local/share/omnigram/omnigram.sock"
@@ -281,7 +284,7 @@ class Remote:
                     await self._connect()
                     attempt = 0
                     await self._listen()
-                    error = "the connection to the server dropped"
+                    error = tr("the connection to the server dropped")
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -296,7 +299,7 @@ class Remote:
 
     async def _connect(self):
         if not self.config.ready:
-            raise RemoteError("set the server's host, user and SSH key first")
+            raise RemoteError(tr("set the server's host, user and SSH key first"))
         if not self.config.socket:
             home = (await self.ssh.run('echo "$HOME"')).strip()
             self.configure(ServerConfig(**{**vars(self.config), "socket": f"{home}/.local/share/omnigram/omnigram.sock"}))
@@ -307,14 +310,14 @@ class Remote:
         for _ in range(TUNNEL_WAIT * 4):
             if self._tunnel.poll() is not None:
                 raise RemoteError(self._tunnel.stderr.read().decode("utf-8", "replace").strip()
-                                  or "ssh couldn't open the tunnel")
+                                  or tr("ssh couldn't open the tunnel"))
             try:
                 status = await self.request("GET", "/status", timeout=5)
                 break
             except (aiohttp.ClientError, asyncio.TimeoutError, RemoteError):
                 await asyncio.sleep(0.25)
         else:
-            raise RemoteError("the server doesn't answer (is it installed and running? Server → Install)")
+            raise RemoteError(tr("the server doesn't answer (is it installed and running? Server → Install)"))
         self.version, self.api = status["version"], status["api"]
         self._ws = await self._http.ws_connect(self._url + "/events", heartbeat=30)
 
@@ -344,7 +347,7 @@ class Remote:
 
     async def request(self, method: str, path: str, body=None, timeout: float | None = 60) -> dict:
         if self._http is None:
-            raise RemoteError("not connected to the server")
+            raise RemoteError(tr("not connected to the server"))
         async with self._http.request(method, self._url + path, json=body,
                                       timeout=aiohttp.ClientTimeout(total=timeout)) as response:
             reply = await response.json(content_type=None) if response.content_length != 0 else {}
@@ -361,6 +364,7 @@ class Remote:
             self.jobs = {job["key"]: job["verb"] for job in m["jobs"]}
             self.accounts = {a.session: a for a in wire.decode(m["accounts"], root)}
             self.version, self.api = m["version"], m["api"]
+            self._opted_out(m.get("optout", []))  # found while this desktop was away; before ours replaces the list
             self._set_state("online")
             asyncio.ensure_future(self._after_connect())
             self.publish("snapshot", {"accounts": list(self.accounts.values()), "jobs": dict(self.jobs)})
@@ -373,11 +377,16 @@ class Remote:
         elif kind == "job_ended":
             self.jobs.pop(m["key"], None)
             self.publish(kind, m)
+        elif kind == "run_event":
+            self.publish(kind, m)
         elif kind == "account":
             account = wire.decode(m["account"], root)
             if account.placement == "local":
                 self.accounts[account.session] = account
             self.publish(kind, {"account": account})
+        elif kind == "opted_out":
+            if self._opted_out(m["people"]):  # again: a list of ours on its way may have just replaced it there
+                asyncio.ensure_future(self._push_opt_outs())
         elif kind == "ai":
             self._write_mirror(m["session"], m["data"])
             self.publish(kind, {"session": m["session"]})
@@ -390,6 +399,19 @@ class Remote:
         elif kind == "log":
             self.publish("log", {"session": m.get("session", ""), "line": "☁ " + m["line"]})
 
+    def _opted_out(self, people: list[dict]) -> bool:
+        try:
+            return self.engine.opt_out.merge(people)
+        except (OSError, ValueError) as e:
+            self.publish("log", {"session": "", "line": f"✗ {e}"})
+            return False
+
+    async def _push_opt_outs(self):
+        try:
+            await self.request("POST", "/settings", {"optout": self.engine.opt_out.people()})
+        except Exception as e:  # the next reconnect sends it with the settings
+            self.publish("log", {"session": "", "line": tr("✗ server: {}", e)})
+
     async def _after_connect(self):
         """Once online: the server gets this desktop's settings, and the AI profile mirrors catch up."""
         try:
@@ -397,7 +419,7 @@ class Remote:
             for session in list(self.accounts):
                 self._write_mirror(session, await self.request("GET", f"/ai/{session}"))
         except Exception as e:  # the next reconnect tries again
-            self.publish("log", {"session": "", "line": f"✗ server: {e}"})
+            self.publish("log", {"session": "", "line": tr("✗ server: {}", e)})
 
     # ---- AI profiles: a local mirror, edits sent as merges --------------------------------------------------
 
@@ -432,14 +454,15 @@ class Remote:
         try:
             await self.request("PATCH", f"/ai/{session}", patch)
         except Exception as e:
-            self.publish("log", {"session": session, "line": f"✗ server: AI settings not saved there: {e}"})
+            self.publish("log", {"session": session, "line": tr("✗ server: AI settings not saved there: {}", e)})
 
     # ---- settings and accounts -----------------------------------------------------------------------------
 
     async def push_settings(self):
         values = {**self.engine.settings.for_server(), "desktop_tz": self.engine.local_tz or "",
+                  "language": i18n.language,
                   "managed_ids": sorted(self.engine.managed_ids())}
-        await self.request("POST", "/settings", {"values": values})
+        await self.request("POST", "/settings", {"values": values, "optout": self.engine.opt_out.people()})
 
     async def push_meta(self, accounts: list[Account]):
         """Send the server the desktop's edits of its accounts (proxy, folder, …), only when something changed."""
@@ -471,7 +494,7 @@ class Remote:
     async def download_backup(self, dest: Path):
         async with self._http.get(self._url + "/backup", timeout=aiohttp.ClientTimeout(total=None)) as response:
             if response.status != 200:
-                raise RemoteError((await response.json(content_type=None)).get("error", "backup failed"))
+                raise RemoteError((await response.json(content_type=None)).get("error", tr("backup failed")))
             with open(dest, "wb") as f:
                 async for chunk in response.content.iter_chunked(1 << 16):
                     f.write(chunk)
@@ -486,10 +509,36 @@ class Remote:
         return wire.decode(reply.get("result"), self.engine.root)
 
     async def start_job(self, key: str, call: RemoteCall, verb: str):
-        await self.request("POST", "/jobs", {"key": key, "verb": verb, **call.body()})
+        body, run = call.body(), None
+        # The server gets a new run with the job; from then on it is only there. Continuing one finds no file here.
+        if call.name == "run_broadcast" and Path(call.args[0]).exists():
+            run = Path(call.args[0])
+            body["files"] = encode_files({f"runs/{run.name}": run.read_bytes()})
+        try:
+            await self.request("POST", "/jobs", {"key": key, "verb": verb, **body})
+        finally:
+            if run:  # also when it isn't clear whether the server started it: continuing here could repeat it
+                runs.delete(run)
 
     async def stop_job(self, key: str):
         await self.request("DELETE", f"/jobs/{key}")
+
+    async def list_runs(self) -> dict:
+        """{"runs": a runs.Run.row() each, "running": the ids of those going on, "broken": unreadable files}"""
+        if self.api != API:
+            raise RemoteError(tr("the server runs another version of Omnigram, update it first"))
+        return await self.request("GET", "/runs")
+
+    async def get_run(self, run_id: str) -> runs.Run:
+        """A copy to look at. It is never written to this computer, where it could be continued a second time."""
+        reply = await self.request("GET", f"/runs/{quote(run_id, safe='')}")
+        run = runs.parse(self.engine.root / "runs" / f"{run_id}.json", reply["head"], reply["events"].encode())
+        if not reply["running"]:
+            run.settle()
+        return run
+
+    async def delete_run(self, run_id: str):
+        await self.request("DELETE", f"/runs/{quote(run_id, safe='')}")
 
     async def bot(self, on: bool):
         await self.request("POST", "/bot", {"on": on})
@@ -497,7 +546,7 @@ class Remote:
     def busy(self, session: str, own: str = "") -> str:
         from omnigram.engine import SHARED, job_kind, job_session
         if self.state != "online":
-            return "on the server, which is offline"
+            return tr("on the server, which is offline")
         for key, verb in self.jobs.items():
             if job_session(key) == session and key != f"{own}/{session}" and not (
                     own in SHARED and job_kind(key) in SHARED):
@@ -544,11 +593,11 @@ class RemoteChatClient:
             self.on_event("connection", True)
         except Exception as e:
             self.on_event("connection", False)
-            self.remote.publish("log", {"session": self.session, "line": f"✗ chats: {e}"})
+            self.remote.publish("log", {"session": self.session, "line": tr("✗ chats: {}", e)})
 
     async def run(self):
         if self.remote.state != "online":
-            raise RemoteError("the server is offline")
+            raise RemoteError(tr("the server is offline"))
         self._ready = asyncio.get_running_loop().create_future()
         self.remote.chat_listeners.setdefault(self.session, set()).add(self._event)
         try:
@@ -633,7 +682,7 @@ class RemoteChatClient:
                                          params={"chat_id": str(chat_id), "msg_id": str(msg_id)},
                                          timeout=aiohttp.ClientTimeout(total=None)) as response:
             if response.status != 200:
-                raise RemoteError((await response.json(content_type=None)).get("error", "download failed"))
+                raise RemoteError((await response.json(content_type=None)).get("error", tr("download failed")))
             name = base64.b64decode(response.headers["X-Filename"]).decode()
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / Path(name).name

@@ -10,6 +10,8 @@ from pathlib import Path
 from telethon.crypto import AES, AuthKey
 from telethon.sessions import SQLiteSession
 
+from omnigram.i18n import tr
+
 # Production DC addresses; Telethon replaces them with fresh ones after connecting.
 DC_IPS = {1: "149.154.175.53", 2: "149.154.167.51", 3: "149.154.175.100", 4: "149.154.167.91", 5: "91.108.56.130"}
 MTP_AUTHORIZATION = 0x4B  # tdesktop dbiMtpAuthorization block id
@@ -29,7 +31,7 @@ def import_session(src: Path, dest_dir: Path) -> Path:
     with closing(sqlite3.connect(src)) as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
         if not columns:
-            raise ValueError(f"{src.name}: not a Telethon or Pyrogram session")
+            raise ValueError(tr("{}: not a Telethon or Pyrogram session", src.name))
         if "server_address" in columns:
             return Path(shutil.copy(src, dest_dir / src.name))
         dc_id, auth_key = db.execute("SELECT dc_id, auth_key FROM sessions").fetchone()
@@ -88,7 +90,7 @@ def read_tdf(base: Path) -> bytes:
         version, data, digest = raw[4:8], raw[8:-16], raw[-16:]
         if hashlib.md5(data + struct.pack("<i", len(data)) + version + b"TDF$").digest() == digest:
             return data
-    raise FileNotFoundError(f"no valid tdata file for {base.name}")
+    raise FileNotFoundError(tr("no valid tdata file for {}", base.name))
 
 
 def _aes_key_iv(key: bytes, msg_key: bytes) -> tuple[bytes, bytes]:
@@ -105,7 +107,7 @@ def decrypt_local(data: bytes, key: bytes) -> bytes:
     msg_key = data[:16]
     plain = AES.decrypt_ige(data[16:], *_aes_key_iv(key, msg_key))
     if hashlib.sha1(plain).digest()[:16] != msg_key:
-        raise ValueError("wrong passcode or corrupted tdata")
+        raise ValueError(tr("wrong passcode or corrupted tdata"))
     (size,) = struct.unpack_from("<I", plain)  # size includes these 4 bytes
     return plain[4:size]
 
@@ -128,7 +130,7 @@ def import_tdata(tdata: Path, dest_dir: Path, passcode: str = "") -> list[Path]:
         name = file_part("data" if index == 0 else f"data#{index + 1}")
         mtp = _Stream(decrypt_local(_Stream(read_tdf(tdata / name)).bytes(), local_key))
         if mtp.read("i") != MTP_AUTHORIZATION:
-            raise ValueError(f"account {index}: no MTP authorization block")
+            raise ValueError(tr("account {}: no MTP authorization block", index))
         auth = _Stream(mtp.bytes())
         user_id, dc_id = auth.read("i"), auth.read("i")
         if user_id == dc_id == -1:  # kWideIdsTag: 64-bit user id follows

@@ -61,6 +61,8 @@ def _restorable(rel: str, imported: list[str]) -> bool:
             account_file_path(session, rel)
         except ValueError:
             continue
-        if not rel.startswith("sessions/"):
+        # a broadcast that ran on after this backup would start over from here: its run is kept, but only a person
+        # may continue it
+        if not rel.startswith(("sessions/", "jobs/broadcast__")):
             return True
     return False

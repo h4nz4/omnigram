@@ -1,11 +1,4 @@
-"""Tests for omnigram.broadcast — recipient handling, message planning, pacing.
-
-The broadcast itself (the Telethon send loop) lives in telegram.send_broadcast; everything
-that can be decided without a network connection lives here so it is testable and cannot
-surprise the user mid-run: dedupe, blacklist, per-recipient rendering, pacing between sends.
-"""
-from random import Random
-
+"""Tests for omnigram.broadcast — recipient handling. Sending a broadcast is tested in test_runs.py."""
 import pytest
 
 from omnigram.broadcast import (
@@ -13,9 +6,7 @@ from omnigram.broadcast import (
     batches,
     dedupe,
     filter_blacklist,
-    plan,
     recipients_from_users,
-    total_seconds,
 )
 
 
@@ -58,46 +49,6 @@ def test_filter_blacklist_empty_is_noop():
     assert filter_blacklist(rs, ids=set(), usernames=set()) == rs
 
 
-def test_plan_renders_template_per_recipient():
-    rs = [Recipient(id=1, first_name="Anna"), Recipient(id=2, first_name="Bob")]
-    steps = plan(rs, "Hi {first_name}!", min_delay=1, max_delay=1, seed=Random(0))
-    assert [s.text for s in steps] == ["Hi Anna!", "Hi Bob!"]
-
-
-def test_plan_includes_recipient_with_each_step():
-    rs = [Recipient(id=7, first_name="Zoe")]
-    steps = plan(rs, "hey", min_delay=0, max_delay=0)
-    assert steps[0].recipient.id == 7
-
-
-def test_plan_delays_within_bounds():
-    rs = [Recipient(id=i) for i in range(20)]
-    steps = plan(rs, "hi", min_delay=2, max_delay=5, seed=Random(1))
-    assert steps[0].delay == 0  # first send is immediate
-    assert all(2 <= s.delay <= 5 for s in steps[1:])
-
-
-def test_plan_first_delay_is_zero():
-    """The first send should not wait — the user just pressed the button."""
-    rs = [Recipient(id=1), Recipient(id=2)]
-    steps = plan(rs, "hi", min_delay=3, max_delay=3, seed=Random(0))
-    assert steps[0].delay == 0
-    assert steps[1].delay == 3
-
-
-def test_plan_is_deterministic_with_seed():
-    rs = [Recipient(id=i) for i in range(5)]
-    a = plan(rs, "hi", min_delay=1, max_delay=9, seed=Random(42))
-    b = plan(rs, "hi", min_delay=1, max_delay=9, seed=Random(42))
-    assert [s.delay for s in a] == [s.delay for s in b]
-
-
-def test_total_seconds_sums_delays():
-    rs = [Recipient(id=i) for i in range(4)]
-    steps = plan(rs, "hi", min_delay=1, max_delay=1, seed=Random(0))
-    assert total_seconds(steps) == 3
-
-
 def test_batches_splits_evenly_and_keeps_order():
     rs = [Recipient(id=i) for i in range(5)]
     out = batches(rs, 2)
@@ -107,14 +58,6 @@ def test_batches_splits_evenly_and_keeps_order():
 def test_batches_rejects_zero_size():
     with pytest.raises(ValueError):
         batches([Recipient(id=1)], 0)
-
-
-def test_plan_respects_max_per_hour_by_setting_min_delay():
-    """When the caller caps sends/hour, the plan's floor delay must honor that cap."""
-    rs = [Recipient(id=i) for i in range(3)]
-    steps = plan(rs, "hi", min_delay=0, max_delay=0, per_hour=60, seed=Random(0))
-    # 60/hour = 60s between sends minimum, enforced even though min/max were 0
-    assert all(s.delay >= 60 for s in steps[1:])
 
 
 def test_parse_targets_handles_usernames_ids_and_noise():

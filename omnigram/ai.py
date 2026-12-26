@@ -23,6 +23,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from omnigram import chat
+from omnigram.i18n import tr
+from omnigram.settings import read_text, write_private
 
 OPENROUTER = "https://openrouter.ai/api/v1"
 # Jev is served two ways with the same {state, questions} -> {answers} contract: through OpenRouter's Decisions
@@ -86,7 +88,7 @@ def _post(url: str, key: str, payload: dict, timeout: float, extra_headers: dict
             return json.loads(response.read().decode("utf-8"))
     except HTTPError as e:  # surface the provider's own explanation (bad key, unknown model, rate limit)
         body = e.read().decode("utf-8", "replace")[:300]
-        raise ValueError(f"{url.split('/')[2]} answered {e.code}: {body}") from None
+        raise ValueError(tr("{} answered {}: {}", url.split('/')[2], e.code, body)) from None
 
 
 def list_models(config: ProviderConfig) -> list[tuple[str, str]]:
@@ -102,7 +104,7 @@ def complete(config: ProviderConfig, messages: list[dict], model: str = "", max_
              temperature: float = 0.8) -> str:
     """One chat-completion call; returns the reply text. Blocking: run it in a worker thread."""
     if not config.ready:
-        raise ValueError("no AI provider configured (Settings → AI)")
+        raise ValueError(tr("no AI provider configured (Settings → AI)"))
     payload = {"model": model or config.model or DEFAULT_MODEL, "messages": messages, "max_tokens": max_tokens,
                "temperature": temperature}
     extra = {"X-Title": "Omnigram"} if config.provider == "openrouter" else None
@@ -110,7 +112,7 @@ def complete(config: ProviderConfig, messages: list[dict], model: str = "", max_
     try:
         return (body["choices"][0]["message"]["content"] or "").strip()
     except (KeyError, IndexError, TypeError):
-        raise ValueError(f"unexpected answer from the AI provider: {str(body)[:200]}") from None
+        raise ValueError(tr("unexpected answer from the AI provider: {}", str(body)[:200])) from None
 
 
 def jev(config: ProviderConfig, state, questions: dict) -> dict:
@@ -118,7 +120,7 @@ def jev(config: ProviderConfig, state, questions: dict) -> dict:
     Returns {question id: answer}; each answer has 'noul', or 'choice'/'probabilities'/'confidence',
     or 'score'/'confidence'. Blocking: run it in a worker thread."""
     if not config.jev_ready:
-        raise ValueError("no key for Jev (Settings → AI)")
+        raise ValueError(tr("no key for Jev (Settings → AI)"))
     url, key, model = config.jev_target()
     extra = {"X-Title": "Omnigram"} if url == JEV_OPENROUTER else None
     body = _post(url, key, {"state": state, "model": model, "questions": questions}, 30, extra)
@@ -188,7 +190,7 @@ class ProfileStore:
     def load(cls, path: Path) -> ProfileStore:
         if not path.exists():
             return cls(path)
-        data = json.loads(path.read_text("utf-8"))
+        data = json.loads(read_text(path))
         return cls(path, data.get("defaults", {}), data.get("chats", {}))
 
     @classmethod
@@ -205,10 +207,8 @@ class ProfileStore:
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")  # write-then-rename: never a half-written file
-        tmp.write_text(json.dumps({"defaults": self.defaults, "chats": self.chats}, ensure_ascii=False, indent=1),
-                       "utf-8")
-        tmp.replace(self.path)
+        write_private(self.path, json.dumps({"defaults": self.defaults, "chats": self.chats}, ensure_ascii=False,
+                                            indent=1))
 
     def override(self, chat_id: int) -> dict:
         return self.chats.get(str(chat_id), {}).get("profile", {})

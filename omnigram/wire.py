@@ -13,6 +13,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from omnigram import ai, autopilot, broadcast, chat, funnel, store, warmup
+from omnigram.i18n import tr
 
 TYPES = {cls.__name__: cls for cls in (
     chat.Chat, chat.Msg, warmup.Action, broadcast.Recipient, broadcast.Step, funnel.Step, funnel.Funnel,
@@ -62,7 +63,7 @@ def encode(value, root: Path | None = None, portable: bool = False):
             except ValueError:
                 pass
         if portable:
-            raise NotPortable(f"{value} is a folder on this computer; this doesn't work for a server account")
+            raise NotPortable(tr("{} is a folder on this computer; this doesn't work for a server account", value))
         return {"$": "path", "v": str(value)}
     if dataclasses.is_dataclass(value) and type(value).__name__ in TYPES:
         return {"$": "dc", "t": type(value).__name__,
