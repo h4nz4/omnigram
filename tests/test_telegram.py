@@ -80,7 +80,7 @@ def test_check_numbers_never_imports_the_accounts_own_number(monkeypatch):
 
     class FakeClient:
         async def get_me(self):
-            return SimpleNamespace(id=7, phone="84993297918", username="me_user",
+            return SimpleNamespace(id=7, phone="15555550123", username="me_user",
                                    first_name="Me", last_name="Self")
 
         async def __call__(self, request):
@@ -108,7 +108,7 @@ def test_check_numbers_never_imports_the_accounts_own_number(monkeypatch):
     monkeypatch.setattr(tg, "_client", lambda *a, **k: FakeContext())
     monkeypatch.setattr(tg, "_authorized", fake_authorized)
     rows = asyncio.run(tg.check_numbers(Path("x.session"), 1, "hash", "",
-                                        ["+84993297918", "+15555550100"]))
+                                        ["+15555550123", "+15555550100"]))
     assert imported == ["15555550100"], f"own number must not be imported, imported={imported}"
     own, other = rows
     assert own["registered"] is True and own["self"] is True and own["id"] == 7
