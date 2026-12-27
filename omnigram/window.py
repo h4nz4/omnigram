@@ -1,5 +1,6 @@
 import asyncio
 import shutil
+import sqlite3
 import time
 from collections import Counter
 from concurrent.futures import Future
@@ -23,7 +24,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QColor, QCursor, QDesktopServices, QIntValidator, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QGuiApplication, QIntValidator, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -73,13 +74,14 @@ from omnigram.dialogs import (
     InfoDialog,
     ListenerDialog,
     PasswordDialog,
+    PasteStringsDialog,
     ProfileDialog,
     ProxyPage,
     ScheduleDialog,
     SessionsDialog,
 )
 from omnigram.i18n import tr
-from omnigram.importers import import_session, import_tdata, read_session_json
+from omnigram.importers import import_session, import_tdata, read_session_json, session_string
 from omnigram.remote import Remote, RemoteCall
 from omnigram.server import META_FIELDS
 from omnigram.limits_page import PROFILES, LimitsPage
@@ -128,10 +130,12 @@ CATEGORIES = [
     ("Accounts", [
         ("import_sessions", "Import sessions", "file-input", lambda w: w.import_sessions()),
         ("import_tdata", "Import tdata", "folder-input", lambda w: w.import_tdata()),
+        ("paste_strings", "Paste session strings", "file-text", lambda w: PasteStringsDialog(w).exec()),
         ("login_phone", "Log in with number", "phone", lambda w: w.login_with_phone()),
         ("check_selected", "Check selected", "list-checks", lambda w: w.check(w.targets())),
         ("check_all", "Check all", "refresh-cw", lambda w: w.check(w.model.accounts)),
         ("export", "Export selected", "file-output", lambda w: w.export()),
+        ("copy_strings", "Copy session strings", "copy", lambda w: w.copy_strings()),
         ("spam_check", "Spam checker", "shield-alert", lambda w: w.check_spam(w.targets())),
         ("backup", "Session backups", "archive", lambda w: w.backup_export()),
         ("restore", "Restore sessions", "archive-restore", lambda w: w.backup_restore()),
@@ -228,6 +232,7 @@ ACCOUNT_MENU = [
     ("Move to server…", "server", lambda w: w.move_to_server(w.targets())),
     ("Move back to this computer…", "download", lambda w: w.move_back(w.targets())),
     ("Export…", "file-output", lambda w: w.export()),
+    ("Copy session string…", "copy", lambda w: w.copy_strings()),
     None,
     ("Move to trash", "trash", lambda w: w.trash(w.targets())),
 ]
@@ -523,7 +528,7 @@ class MainWindow(QMainWindow):
     def _accounts_page(self) -> QWidget:
         add = QPushButton(tr("Add accounts"), objectName="menu")
         menu = QMenu(add)
-        for item_id in ("import_sessions", "import_tdata", "login_phone", "restore"):
+        for item_id in ("import_sessions", "import_tdata", "paste_strings", "login_phone", "restore"):
             label, icon, handler = FUNCS[item_id]
             menu.addAction(icons.get(icon), tr(label), lambda h=handler: h(self))
         add.setMenu(menu)
@@ -602,8 +607,10 @@ class MainWindow(QMainWindow):
         self.list_stack.addWidget(self.table)
         self.list_stack.addWidget(self._empty_state(
             tr("No accounts yet"),
-            tr("Bring in Telethon or Pyrogram session files, a Telegram Desktop folder, or log in with a phone number."),
+            tr("Bring in Telethon or Pyrogram session files, session strings, a Telegram Desktop folder, or log in with a "
+               "phone number."),
             [(tr("Import sessions"), self.import_sessions), (tr("Import tdata"), self.import_tdata),
+             (tr("Paste session strings"), lambda: PasteStringsDialog(self).exec()),
              (tr("Log in with number"), self.login_with_phone)]))
         self.list_stack.addWidget(self._empty_state(
             tr("No account matches"), tr("Change the search or the filters to see accounts again."),
@@ -1677,6 +1684,14 @@ class MainWindow(QMainWindow):
         if extra:
             self.changed()
 
+    def strings_added(self, added: dict[str, int]):
+        """New sessions from pasted strings: name -> user id (0 = unknown until Check)."""
+        self.reload()
+        for account in self.model.accounts:
+            account.user_id = added.get(account.session) or account.user_id
+        self.changed()
+        self.log(tr("✓ added {} account(s) from session strings; Check loads their names", len(added)))
+
     def import_tdata(self):
         folder = QFileDialog.getExistingDirectory(self, tr("Select tdata folder"))
         if not folder:
@@ -1799,6 +1814,39 @@ class MainWindow(QMainWindow):
         for account in accounts:
             shutil.copy2(self.store.path(account), folder)
         self.log(tr("✓ exported {} session(s) to {}", len(accounts), folder))
+
+    def copy_strings(self):
+        """The chosen accounts' session strings to the clipboard, one per line. They are full logins: never logged."""
+        if not self.targets():
+            self.choose_first(tr("Tick or select accounts first"))
+            return
+        accounts = self.local_only(self.targets(), tr("copied"))
+        if not accounts:
+            return
+        names = ", ".join(a.name or a.session for a in accounts[:5]) + (
+            tr(" +{} more", len(accounts) - 5) if len(accounts) > 5 else "")
+        box = QMessageBox(QMessageBox.Warning, tr("Copy session strings"), names, parent=self)
+        box.setTextFormat(Qt.PlainText)
+        box.setInformativeText(tr(
+            "Whoever has this string is logged in to the account, without a code or a password. Keep it as safe as a "
+            "password.\n\nUse it in one place at a time: Telegram may end a session that connects from two."))
+        web = box.addButton(tr("Copy for GramJS"), QMessageBox.AcceptRole)
+        telethon = box.addButton(tr("Copy for Telethon"), QMessageBox.AcceptRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() not in (web, telethon):
+            return
+        strings = []
+        for account in accounts:
+            try:
+                strings.append(session_string(self.store.path(account), web=box.clickedButton() is web))
+            except (ValueError, KeyError, sqlite3.Error) as e:
+                self.log(f"✗ [{account.name or account.session}] {e}")
+        if strings:
+            QGuiApplication.clipboard().setText("\n".join(strings))
+            self.log(tr("✓ copied {} session string(s)", len(strings)))
 
     def trash(self, accounts: list[Account]):
         accounts = [a for a in self.local_only(accounts, tr("trashed")) if not self.busy(a)]

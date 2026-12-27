@@ -20,7 +20,7 @@ A cross-platform (Windows / macOS / Linux) desktop app for managing your own Tel
 
 ## Features
 
-- **Import** accounts from Telethon or Pyrogram `.session` files, or from a Telegram Desktop `tdata/` folder (including passcode-protected ones), or log in with a phone number.
+- **Import** accounts from Telethon or Pyrogram `.session` files, or from a Telegram Desktop `tdata/` folder (including passcode-protected ones), paste session strings (GramJS, Telethon or Pyrogram), or log in with a phone number. Copy an account's session string for GramJS or Telethon.
 - **Accounts** — status checks, spam check, statistics, dashboard, session backup and restore, 2FA manager, active sessions, profile editor.
 - **Proxies** — per-account proxies, a proxy pool with ping and exit-IP geo lookup, even distribution across accounts.
 - **AI replies** — per chat: Draft (the AI suggests, you send) or Auto (it answers with human pacing), writing as you in your languages and style. A chat model (OpenRouter or any OpenAI-compatible endpoint) writes; [Jev](https://typesafe.ai) decides — the contact's language and mood, whether to answer, when to hand the chat back to you, and whether a draft is safe to send. A background autopilot keeps Auto chats answered with the chat window closed; in groups it speaks only when addressed.

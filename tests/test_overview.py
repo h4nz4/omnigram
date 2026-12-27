@@ -1,13 +1,17 @@
 """The main window around the accounts table: what the numbers, the state filter, the panel and the proxy column say."""
+import os
 import time
 from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QStandardPaths, Qt
-from PySide6.QtWidgets import QLabel, QPushButton
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QLabel, QMessageBox, QPushButton
 
 from omnigram import i18n, limits, telegram, window
+from omnigram.dialogs import PasteStringsDialog
 from omnigram.engine import usage_path
+from omnigram.importers import session_string, write_session
 from omnigram.store import Account, Proxy
 
 LOGIN = "socks5://someone:secret@10.0.0.1:1080"
@@ -134,3 +138,42 @@ def test_names_keep_their_room_whatever_the_width(main, qapp):
         main.resize(width, 800)
         qapp.processEvents()
         assert main.table.columnWidth(2) >= window.NAME_ROOM - 12, width
+
+
+def pasted(main, qapp, text):
+    dialog = PasteStringsDialog(main)
+    dialog.strings.setPlainText(text)
+    dialog.on_add()
+    until = time.monotonic() + 10
+    while dialog.overlay.busy and time.monotonic() < until:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert not dialog.overlay.busy
+    return dialog
+
+
+def test_session_strings_are_pasted_and_copied(main, qapp, tmp_path, monkeypatch):
+    path = write_session(tmp_path / "source.session", 1, os.urandom(256))
+    string = session_string(path, web=True)
+    main.reload()  # only what is on the disk
+    dialog = pasted(main, qapp, f"{string}\nnonsense")
+    [account] = main.model.accounts
+    assert account.placement == "local" and dialog.strings.toPlainText() == "nonsense"
+    assert "Added: 1" in dialog.result.text() and "nonsense" not in dialog.result.text()
+    assert "already here" in pasted(main, qapp, string).result.text() and len(main.model.accounts) == 1
+
+    main.model.checked = {account.session}
+    clipboard = QGuiApplication.clipboard()
+    clipboard.setText("before")
+    for button, expected in ("Cancel", "before"), ("Copy for GramJS", string), ("Copy for Telethon", session_string(path, web=False)):
+        monkeypatch.setattr(QMessageBox, "exec", lambda box: None)
+        monkeypatch.setattr(QMessageBox, "clickedButton", lambda box, b=button: next(x for x in box.buttons() if x.text() == b))
+        main.copy_strings()
+        assert clipboard.text() == expected
+    assert string not in main.log_view.toPlainText()
+
+    account.placement = "server"  # its session here is a locked backup
+    clipboard.setText("before")
+    main.copy_strings()
+    assert clipboard.text() == "before"
+    clipboard.clear()

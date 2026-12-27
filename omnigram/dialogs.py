@@ -3,6 +3,7 @@
 Each takes the MainWindow (for .run()/.credentials()/.store) and one Account, fetches its
 current state over Telethon on open, and re-fetches after every change.
 """
+import asyncio
 import functools
 import json
 from collections import Counter
@@ -39,9 +40,60 @@ from PySide6.QtWidgets import (
 from omnigram import proxies, telegram, theme
 from omnigram.accounts_page import AccountDelegate
 from omnigram.i18n import tr
+from omnigram.importers import import_strings
 from omnigram.loading import LoadingOverlay
 from omnigram.store import Account, Proxy
 
+
+
+class PasteStringsDialog(theme.Dialog):
+    """Add accounts from pasted session strings. Nothing connects here. A string is a full login: it is never logged or
+    named in a message, and the ones that worked leave the field."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle(tr("Paste session strings"))
+        self.setMinimumSize(560, 380)
+        about = theme.muted(tr("Session strings of GramJS, Telethon or Pyrogram, one per line. Nothing connects until you "
+                               "check the accounts, so you can give them a proxy first."))
+        self.strings = QPlainTextEdit(placeholderText="1AQAWcGx1dG8…", tabChangesFocus=True)
+        self.strings.setAccessibleName(tr("Session strings"))
+        self.strings.textChanged.connect(lambda: self.add.setEnabled(bool(self.strings.toPlainText().strip())))
+        self.result = QLabel(wordWrap=True, textFormat=Qt.PlainText, visible=False)
+        self.add = QPushButton(tr("Add accounts"), objectName="primary", enabled=False)
+        self.add.clicked.connect(self.on_add)
+        layout = QVBoxLayout(self)
+        layout.addWidget(about)
+        layout.addWidget(self.strings, 1)
+        layout.addWidget(self.result)
+        layout.addWidget(self.add)
+        self.overlay = LoadingOverlay(self, window.run)
+
+    def on_add(self):
+        self.overlay.run(asyncio.to_thread(import_strings, self.strings.toPlainText(), self.window.store.sessions),
+                         tr("Adding accounts…"), self.on_added, change=True)
+
+    def on_added(self, future):
+        try:
+            added, left_out = future.result()
+        except Exception as e:
+            self.show_result(f"✗ {type(e).__name__}: {e}")
+            return
+        if added:
+            self.window.strings_added(added)
+        if not left_out:
+            self.accept()
+            return
+        self.strings.setPlainText("\n".join(string for string, _ in left_out))
+        lines = [tr("line {}: {}", i, why) for i, (_, why) in enumerate(left_out[:5], 1)]
+        if len(left_out) > 5:
+            lines.append(tr("and {} more", len(left_out) - 5))
+        self.show_result("\n".join([tr("Added: {}. Not added, still in the field: {}", len(added), len(left_out)), *lines]))
+
+    def show_result(self, text: str):
+        self.result.setText(text)
+        self.result.show()
 
 
 class PasswordDialog(theme.Dialog):
