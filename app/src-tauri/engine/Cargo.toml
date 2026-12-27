@@ -1,0 +1,23 @@
+[package]
+name = "omnigram-engine"
+version = "0.1.0"
+description = "Accounts, proxies and connections to Telegram, without any window"
+edition = "2024"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+# Not used here: the DNS library under grammers doesn't link without its "std" part.
+critical-section = { version = "1", features = ["std"] }
+getrandom = "0.4"
+grammers-client = { version = "0.12", default-features = false }
+grammers-mtproto = "0.12"
+grammers-mtsender = { version = "0.12", features = ["proxy"] }
+grammers-session = { version = "0.12", default-features = false }
+grammers-tl-types = "0.12"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-socks = "0.5"

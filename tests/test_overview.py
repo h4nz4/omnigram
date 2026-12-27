@@ -1,5 +1,6 @@
 """The main window around the accounts table: what the numbers, the state filter, the panel and the proxy column say."""
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -24,6 +25,7 @@ def main(qapp, tmp_path):
     qapp.setOrganizationName("OmnigramTest")
     qapp.setApplicationName(f"overview-{tmp_path.name}")
     root = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
+    shutil.rmtree(root, ignore_errors=True)  # the folder has the same name in every run
     root.mkdir(parents=True, exist_ok=True)
     (root / "settings.json").write_text('{"language": "en"}', "utf-8")
     telegram.start()

@@ -28,6 +28,36 @@ Headless GUI check: `QT_QPA_PLATFORM=offscreen`.
 - **Bound concurrency** with a semaphore: `telegram._LIMIT` (clients), `proxies._PROBES` (probe sockets).
 - **Model/View for the accounts table** (`AccountModel` → `AccountFilter`); never per-row widgets. Offer filters + live count (`refresh_count`) and whole-set actions via `targets()`.
 
+## The new app (`app/`)
+
+A rewrite as a Tauri 2 app (React, TypeScript) with its own Rust engine, next to the PySide6 app, which stays the working one. So far the engine does accounts (session string or number login, check, remove), their chats, proxies and the API ID; everything else exists only as sample data (`src/store.ts`; Settings → Sample data).
+
+```bash
+cd app && npm ci
+npm run tauri dev                  # window with live reload
+npm run dev                        # the same page in a browser, http://127.0.0.1:5199 (?data=demo|worst|empty|one|200)
+npm run tauri build -- --no-bundle # src-tauri/target/release/omnigram.exe
+npm test                           # the message text parser
+cd src-tauri && cargo test -p omnigram-engine               # offline
+cargo test -p omnigram-engine -- --ignored --test-threads=1 # real Telegram; needs OMNIGRAM_LIVE_STRING, _PROXY; writes only to Saved Messages and deletes it again
+```
+
+- One window, one side panel, no dialogs. A tool lives with the thing it acts on (account, channel, chat, broadcast); `src/tools.ts` maps every tool of `CATEGORIES` to its new place and is what Ctrl+K searches.
+- The look follows Telegram Desktop's own values (`src/styles.css`), but never its logo or name.
+- The content security policy blocks styles added at run time: import a library's stylesheet instead (see `sonner` in `main.tsx`). It shows up only in the built app. The page may call only what `src-tauri/capabilities/main.json` lists.
+- The own-IP rule and the credential rules below hold here too.
+
+**Engine** (`src-tauri/engine/`, no Tauri in it, so it can later run on a server). `src-tauri/src/main.rs` only turns its functions into commands and its `Change`s into events; `src/real.ts` is the page's side, `src/real-ui.tsx` the screens for real accounts. `sample === "real"` in the store is the switch: with it, `act`/`start`/`send` say "not connected yet" instead of pretending, so connect a tool in `real.ts` before showing it.
+- `Engine::route` is the only way to a connection: the account's proxy, or this computer's address only with `own` set by the user. `Engine::hold` keeps an account to one connection. A new operation takes both.
+- Telegram goes through `grammers`. It knows only SOCKS5, so `proxy::Relay` opens a password-protected local SOCKS5 door that leads through any kind of proxy; a dead proxy never falls back to a direct connection. `Link` gives grammers a copy of the login in memory, because it replaces a key Telegram answers 404 to. It panics on some answers: run requests in a task of their own (`App::run`, `check_one`) and answer `BROKEN`.
+- Proxies: two that differ only in the password are two (`Proxy::key`; sellers pick the exit address by the password). A test counts only when Telegram answers through the proxy; `help.getNearestDc`, asked without a login, gives the country (`Link::country`), so no other service is involved. The page is `src/proxies.tsx`: grouped by country, only rows near the visible part exist (`Chunk`); the sample `?data=200` has 3,000 proxies. Live: `live_countries` with `OMNIGRAM_LIVE_PROXIES`.
+- Chats: `live.rs` holds one open connection per account (`Live`), answers the page's questions (`Ask`, one command `chat`) and sends news (`Change::Chat`, event `chat`); `Live::start` must hand the library the account's update state (`updates.getState`), or it silently drops everything Telegram pushes: incoming messages, read receipts, typing (`live_news` tests it); check and proxy changes go through the same connection or close it first. `rows.rs` turns Telegram's types into the plain rows the page shows; its `Book` remembers people, files and access hashes and outlives a reconnect. Peers are `u<id>`, `g<id>`, `c<id>`. Every text that people or bots wrote is a stranger's: file names go through `files::clean`, links through `open_link`.
+- Pictures, sounds and files reach the page through the `media` scheme (`/<account>/<file token>`, ranges supported; up to 10 MB cached in `cache/<account>/`, the cache is cut to 1 GB at start). Files waiting to be sent are under the account name `outbox`; the page only ever holds a token, never a path.
+- `src/chat/` is the page's side: `data.ts` (copy of every account's chats, news, actions; `hear()` once), `list.tsx`, `thread.tsx`, `message.tsx`, `compose.tsx`, `side.tsx`, `viewer.tsx`, `text.ts` (typed `**bold**` to marks and back), `round.ts` (any video to Telegram's round message: 384 px square, a minute at most, H.264 + AAC, through mediabunny and the window's own encoders; Windows' AAC starts at 96 kbit/s). The page of an account is `chats:<id>` in the store. Anything that can't be taken back at Telegram goes through `soon`, which waits five seconds for Undo.
+- Data: `<app data>/omnigram.json` (accounts, proxies, API ID), `logins/<id>.json` (id = hash of the key, so a login can't be added twice), `trash/`. All through `files.rs`; a damaged file stops the app from opening instead of being overwritten. It never touches the PySide6 app's folder. `OMNIGRAM_DATA` = another folder, for tries.
+- `Api::default()` is Telegram Desktop's published ID and hash, the pair AyuGram uses (the maintainer's choice); Settings → Telegram API ID replaces it with the user's own.
+- Errors are sentences for the user and never hold a login, a proxy's user or password, or a number.
+
 ## Architecture
 
 **Threads.** Telethon runs on its own asyncio loop (`telegram.LOOP`) in a daemon thread; Qt owns the main thread. `MainWindow.run(coro, on_done)` schedules via `run_coroutine_threadsafe` and delivers `on_done(future)` on the GUI thread through a queued `Signal`. Coroutines in `telegram.py` take and return plain data (or raise), never touch widgets, and create `TelegramClient` inside the coroutine so it binds to `LOOP`. `QtAsyncio` is unusable (no socket I/O).
