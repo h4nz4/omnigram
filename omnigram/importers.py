@@ -1,5 +1,8 @@
-"""Convert Pyrogram/Telethon session files and Telegram Desktop tdata folders into Telethon .session files."""
+"""Convert Pyrogram/Telethon session files, session strings and Telegram Desktop tdata folders into Telethon .session
+files, and a .session file into a session string."""
+import base64
 import hashlib
+import ipaddress
 import json
 import shutil
 import sqlite3
@@ -14,6 +17,8 @@ from omnigram.i18n import tr
 
 # Production DC addresses; Telethon replaces them with fresh ones after connecting.
 DC_IPS = {1: "149.154.175.53", 2: "149.154.167.51", 3: "149.154.175.100", 4: "149.154.167.91", 5: "91.108.56.130"}
+# What GramJS, which runs in browsers, connects to instead of an IP address.
+WEB_HOSTS = {dc: f"{name}.web.telegram.org" for dc, name in enumerate(("pluto", "venus", "aurora", "vesta", "flora"), 1)}
 MTP_AUTHORIZATION = 0x4B  # tdesktop dbiMtpAuthorization block id
 
 
@@ -36,6 +41,76 @@ def import_session(src: Path, dest_dir: Path) -> Path:
             return Path(shutil.copy(src, dest_dir / src.name))
         dc_id, auth_key = db.execute("SELECT dc_id, auth_key FROM sessions").fetchone()
     return write_session(dest_dir / src.name, dc_id, auth_key)
+
+
+def read_string(text: str) -> tuple[int, bytes, int]:
+    """(dc_id, auth_key, user id or 0) of a GramJS, Telethon or Pyrogram session string. The address in the string is
+    left out: whoever made the string chose it, and DC_IPS has Telegram's own."""
+    wrong = ValueError(tr("not a GramJS, Telethon or Pyrogram session string"))
+    body = (text[1:] if text.startswith("1") else text).rstrip("=").translate(str.maketrans("-_", "+/"))
+    try:
+        data = base64.b64decode(body + "=" * (-len(body) % 4), validate=True)
+    except ValueError:
+        raise wrong from None
+    user_id = 0
+    if text.startswith("1"):  # GramJS: dc, address length, address, port, key; Telethon: dc, 4 or 16 bytes of IP, port, key
+        if len(data) not in (263, 275) and len(data) != 261 + int.from_bytes(data[1:3], "big"):
+            raise wrong
+        dc_id, auth_key = data[0], data[-256:]
+    else:
+        layout = {263: ">B?256sI?", 267: ">B?256sQ?", 271: ">BI?256sQ?"}.get(len(data))  # two old ones, today's
+        if not layout:
+            raise wrong
+        dc_id, *_, test_mode, auth_key, user_id, _bot = struct.unpack(layout, data)
+        if test_mode:
+            raise ValueError(tr("a session of Telegram's test servers"))
+    if dc_id not in DC_IPS or not any(auth_key):
+        raise wrong
+    return dc_id, auth_key, user_id
+
+
+def read_key(path: Path) -> tuple[int, bytes]:
+    """(dc_id, auth_key) of a .session file, read without changing it; it may be in use."""
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT dc_id, auth_key FROM sessions").fetchone()
+    if not row or not row[1]:
+        raise ValueError(tr("session is not logged in"))
+    return row
+
+
+def session_string(path: Path, web: bool) -> str:
+    """The session as a string for GramJS (`web`) or Telethon."""
+    dc_id, auth_key = read_key(path)
+    if web:
+        host = WEB_HOSTS[dc_id].encode()
+        return "1" + base64.b64encode(struct.pack(f">BH{len(host)}sH256s", dc_id, len(host), host, 443, auth_key)).decode()
+    ip = ipaddress.ip_address(DC_IPS[dc_id]).packed
+    return "1" + base64.urlsafe_b64encode(struct.pack(">B4sH256s", dc_id, ip, 443, auth_key)).decode()
+
+
+def import_strings(text: str, dest_dir: Path) -> tuple[dict[str, int], list[tuple[str, str]]]:
+    """Save every session string in `text` (separated by spaces or lines) as a .session file. Returns the new sessions'
+    names with their user ids (0 = unknown), and the strings left out, each with the reason."""
+    known = {}
+    for path in dest_dir.glob("*.session"):
+        try:
+            known[read_key(path)[1]] = path.stem
+        except (sqlite3.Error, ValueError):
+            pass  # not a login, so nothing to compare with
+    added, left_out = {}, []
+    for string in text.split():
+        try:
+            dc_id, auth_key, user_id = read_string(string)
+            if auth_key in known:  # two files with one key would connect as the same login twice
+                raise ValueError(tr("already here as {}", known[auth_key]))
+            stem = "string_" + hashlib.sha256(auth_key).hexdigest()[:10]
+            write_session(dest_dir / f"{stem}.session", dc_id, auth_key)
+        except (ValueError, OSError, sqlite3.Error) as e:
+            left_out.append((string, str(e)))
+            continue
+        known[auth_key] = stem
+        added[stem] = user_id
+    return added, left_out
 
 
 def read_session_json(path: Path) -> dict:
