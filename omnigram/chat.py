@@ -7,6 +7,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
+from omnigram.i18n import tr
+
 
 @dataclass
 class Chat:
@@ -75,12 +77,20 @@ def media_label(kind: str, *, name: str = "", size: int = 0, seconds: float | No
     return {"location": "Location", "contact": "Contact", "poll": "Poll"}.get(kind, "Message")
 
 
+def shown_label(msg: Msg) -> str:
+    """media_label in the interface language. The stored one stays English: the AI reads it in the history."""
+    head, space, rest = msg.media_label.partition(" ")
+    if msg.media in ("audio", "document") and rest and not rest.startswith("·"):
+        return msg.media_label  # a title or file name with spaces, not the "Audio"/"File" fallback
+    return f"{tr(head)}{space}{rest}"
+
+
 def preview(msg: Msg, limit: int = 60) -> str:
     """One line for the chat list: the text's first line, else the media label."""
     text = (msg.text or "").strip().splitlines()
-    line = text[0] if text else msg.media_label
+    line = text[0] if text else shown_label(msg)
     if msg.media and text:
-        line = f"{msg.media_label}, {line}"
+        line = f"{shown_label(msg)}, {line}"
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
@@ -94,10 +104,10 @@ def merge(existing: list[Msg], incoming: list[Msg]) -> list[Msg]:
 
 def day_label(day: date, today: date) -> str:
     if day == today:
-        return "Today"
+        return tr("Today")
     if (today - day).days == 1:
-        return "Yesterday"
-    return f"{day.day} {day:%B}" + ("" if day.year == today.year else f" {day.year}")
+        return tr("Yesterday")
+    return f"{day.day} {tr(f'{day:%B}')}" + ("" if day.year == today.year else f" {day.year}")
 
 
 def starts_day(previous: Msg | None, msg: Msg) -> bool:

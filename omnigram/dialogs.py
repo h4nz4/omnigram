@@ -10,15 +10,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QDateTime, Qt, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QDateTimeEdit,
-    QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -37,33 +36,35 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from omnigram import icons, proxies, telegram
+from omnigram import proxies, telegram, theme
+from omnigram.accounts_page import AccountDelegate
+from omnigram.i18n import tr
 from omnigram.loading import LoadingOverlay
 from omnigram.store import Account, Proxy
 
 
 
-class PasswordDialog(QDialog):
+class PasswordDialog(theme.Dialog):
     """Account → 2FA: shows whether cloud password is on, and lets you set/change/remove it."""
 
     def __init__(self, window, account: Account):
         super().__init__(window)
         self.window, self.account = window, account
-        self.setWindowTitle(f"2FA — {account.name or account.session}")
+        self.setWindowTitle(tr("2FA — {}", account.name or account.session))
         self.setMinimumWidth(360)
 
-        self.state_label = QLabel("Loading current state…")
-        self.current = QLineEdit(echoMode=QLineEdit.Password, placeholderText="required if 2FA is already on")
-        self.new = QLineEdit(echoMode=QLineEdit.Password, placeholderText="leave blank to remove the password")
-        self.hint = QLineEdit(placeholderText="optional hint")
-        self.save = QPushButton("Save", objectName="primary")
+        self.state_label = QLabel(tr("Loading current state…"))
+        self.current = QLineEdit(echoMode=QLineEdit.Password, placeholderText=tr("required if 2FA is already on"))
+        self.new = QLineEdit(echoMode=QLineEdit.Password, placeholderText=tr("leave blank to remove the password"))
+        self.hint = QLineEdit(placeholderText=tr("optional hint"))
+        self.save = QPushButton(tr("Save"), objectName="primary")
         self.save.clicked.connect(self.on_save)
 
         form = QFormLayout()
         form.addRow(self.state_label)
-        form.addRow("Current password", self.current)
-        form.addRow("New password", self.new)
-        form.addRow("Hint", self.hint)
+        form.addRow(tr("Current password"), self.current)
+        form.addRow(tr("New password"), self.new)
+        form.addRow(tr("Hint"), self.hint)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.save)
@@ -71,61 +72,63 @@ class PasswordDialog(QDialog):
         self.load()
 
     def load(self):
-        self.overlay.run(self.window.call(self.account, telegram.password_state), "Reading the 2FA state…",
+        self.overlay.run(self.window.call(self.account, telegram.password_state), tr("Reading the 2FA state…"),
                          self.on_state)
 
     def on_state(self, future):
         try:
             state = future.result()
         except Exception as e:
-            self.state_label.setText(f"Could not read password state: {e}")
+            self.state_label.setText(tr("Could not read password state: {}", e))
             return
         self.state_label.setText(
-            f"2FA is currently {'ON' if state['has_password'] else 'OFF'}" +
-            (f" (hint: {state['hint']})" if state["hint"] else ""))
+            tr("2FA is currently {}", tr('ON') if state['has_password'] else tr('OFF')) +
+            (tr(" (hint: {})", state['hint']) if state["hint"] else ""))
         self.current.setEnabled(state["has_password"])
 
     def on_save(self):
         coro = self.window.call(self.account, telegram.set_password, self.current.text(), self.new.text(),
                                 self.hint.text())
         self.current.clear(), self.new.clear()  # never kept around, whatever the outcome
-        self.overlay.run(coro, "Updating the 2FA password…", self.on_saved, change=True)
+        self.overlay.run(coro, tr("Updating the 2FA password…"), self.on_saved, change=True)
 
     def on_saved(self, future):
         try:
             future.result()
         except Exception as e:
-            QMessageBox.warning(self, "Could not change password", str(e))
+            QMessageBox.warning(self, tr("Could not change password"), str(e))
             return
-        self.window.log(f"✓ [{self.account.name or self.account.session}] 2FA password updated")
+        self.window.log(tr("✓ [{}] 2FA password updated", self.account.name or self.account.session))
         self.hint.clear()
         self.load()
 
 
-class SessionsDialog(QDialog):
+class SessionsDialog(theme.Dialog):
     """Account → active sessions: list Telegram's own device list and let you sign the others out."""
 
     def __init__(self, window, account: Account):
         super().__init__(window)
         self.window, self.account = window, account
-        self.setWindowTitle(f"Sessions & access — {account.name or account.session}")
+        self.setWindowTitle(tr("Sessions & access — {}", account.name or account.session))
         self.setMinimumSize(480, 320)
 
         self.list = QListWidget()
-        self.terminate_all = QPushButton("Sign out all other sessions")
+        self.terminate_all = QPushButton(tr("Sign out all other sessions"))
         self.terminate_all.clicked.connect(self.on_terminate_all)
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.accept)
         layout = QVBoxLayout(self)
         layout.addWidget(self.list)
-        layout.addWidget(self.terminate_all)
-        layout.addWidget(buttons)
+        row = QHBoxLayout()
+        row.addWidget(self.terminate_all)
+        row.addWidget(buttons, 1)
+        layout.addLayout(row)
         self.overlay = LoadingOverlay(self, window.run)
         self.reload()
 
     def reload(self):
-        self.overlay.run(self.window.call(self.account, telegram.authorizations), "Loading active sessions…",
+        self.overlay.run(self.window.call(self.account, telegram.authorizations), tr("Loading active sessions…"),
                          self.on_loaded)
 
     def on_loaded(self, future):
@@ -133,17 +136,18 @@ class SessionsDialog(QDialog):
         try:
             sessions = future.result()
         except Exception as e:
-            self.list.addItem(f"Could not load sessions: {e}")
+            self.list.addItem(tr("Could not load sessions: {}", e))
             return
         for s in sessions:
             row = QWidget()
-            text = QLabel(f"{'★ ' if s['current'] else ''}{s['device']} — {s['app']}\n"
-                         f"{s['ip']} · {s['location']} · last active {s['active']}")
+            text = QLabel(tr("{}{} — {}\n"
+                            "{} · {} · last active {}", tr('This one: ') if s['current'] else '', s['device'], s['app'], s['ip'],
+                            s['location'], s['active']))
             box = QHBoxLayout(row)
             box.setContentsMargins(4, 4, 4, 4)
             box.addWidget(text, 1)
             if not s["current"]:
-                kick = QPushButton("Sign out")
+                kick = QPushButton(tr("Sign out"))
                 kick.clicked.connect(lambda _, h=s["hash"]: self.on_terminate(h))
                 box.addWidget(kick)
             item = QListWidgetItem()
@@ -153,17 +157,17 @@ class SessionsDialog(QDialog):
 
     def on_terminate(self, hash_: int):
         self.overlay.run(self.window.call(self.account, telegram.terminate_authorization, hash_),
-                         "Signing that session out…", self.on_terminated, change=True)
+                         tr("Signing that session out…"), self.on_terminated, change=True)
 
     def on_terminate_all(self):
         self.overlay.run(self.window.call(self.account, telegram.terminate_other_authorizations),
-                         "Signing out all other sessions…", self.on_terminated, change=True)
+                         tr("Signing out all other sessions…"), self.on_terminated, change=True)
 
     def on_terminated(self, future):
         try:
             future.result()
         except Exception as e:
-            QMessageBox.warning(self, "Could not sign out", str(e))
+            QMessageBox.warning(self, tr("Could not sign out"), str(e))
             return
         self.reload()
 
@@ -177,34 +181,34 @@ def profile_changes(before: dict, fields: dict) -> dict:
     return {key: value for key, value in after.items() if value != before.get(key, "")}
 
 
-class ProfileDialog(QDialog):
+class ProfileDialog(theme.Dialog):
     """Account → profile: edit the name/username/bio Telegram shows for this account. The current values are
     loaded from Telegram on open (the local cache has no bio, and may be stale), and Save sends only changes."""
 
     def __init__(self, window, account: Account):
         super().__init__(window)
         self.window, self.account = window, account
-        self.setWindowTitle(f"Profile — {account.name or account.session}")
+        self.setWindowTitle(tr("Profile — {}", account.name or account.session))
         self.setMinimumWidth(360)
         self.before: dict = {}
 
         self.first = QLineEdit()
         self.last = QLineEdit()
-        self.username = QLineEdit(placeholderText="none")
-        self.about = QLineEdit(placeholderText="none")
-        self.save = QPushButton("Save", objectName="primary")
+        self.username = QLineEdit(placeholderText=tr("none"))
+        self.about = QLineEdit(placeholderText=tr("none"))
+        self.save = QPushButton(tr("Save"), objectName="primary")
         self.save.clicked.connect(self.on_save)
 
         form = QFormLayout()
-        form.addRow("First name", self.first)
-        form.addRow("Last name", self.last)
-        form.addRow("Username", self.username)
-        form.addRow("Bio", self.about)
+        form.addRow(tr("First name"), self.first)
+        form.addRow(tr("Last name"), self.last)
+        form.addRow(tr("Username"), self.username)
+        form.addRow(tr("Bio"), self.about)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.save)
         self.overlay = LoadingOverlay(self, window.run)
-        self.overlay.run(window.call(account, telegram.get_profile), "Loading the profile…", self.on_loaded)
+        self.overlay.run(window.call(account, telegram.get_profile), tr("Loading the profile…"), self.on_loaded)
 
     def fields(self) -> dict:
         return {"first_name": self.first.text(), "last_name": self.last.text(), "username": self.username.text(),
@@ -214,7 +218,7 @@ class ProfileDialog(QDialog):
         try:
             self.before = future.result()
         except Exception as e:
-            QMessageBox.warning(self, "Could not load the profile", str(e))
+            QMessageBox.warning(self, tr("Could not load the profile"), str(e))
             self.reject()
             return
         self.first.setText(self.before["first_name"])
@@ -228,22 +232,22 @@ class ProfileDialog(QDialog):
             self.accept()
             return
         self.overlay.run(self.window.call(self.account, functools.partial(telegram.update_profile, **changes)),
-                         "Saving the profile…", self.on_saved, change=True)
+                         tr("Saving the profile…"), self.on_saved, change=True)
 
     def on_saved(self, future):
         try:
             result = future.result()
         except Exception as e:
-            QMessageBox.warning(self, "Could not update profile", str(e))
+            QMessageBox.warning(self, tr("Could not update profile"), str(e))
             return
         self.account.name, self.account.username = result["name"], result["username"]
         self.window.model.account_changed(self.account)
         self.window.changed()
-        self.window.log(f"✓ [{self.account.name or self.account.session}] profile updated")
+        self.window.log(tr("✓ [{}] profile updated", self.account.name or self.account.session))
         self.accept()
 
 
-class InfoDialog(QDialog):
+class InfoDialog(theme.Dialog):
     """Read-only text fetched once: render(result) -> str, shown when `coro` finishes."""
 
     def __init__(self, window, title: str, coro, render, status: str = "Loading…"):
@@ -258,16 +262,16 @@ class InfoDialog(QDialog):
         layout.addWidget(self.text)
         layout.addWidget(buttons)
         self.overlay = LoadingOverlay(self, window.run)
-        self.overlay.run(coro, status, self.on_done)
+        self.overlay.run(coro, tr(status), self.on_done)
 
     def on_done(self, future):
         try:
             self.text.setPlainText(self.render(future.result()))
         except Exception as e:
-            self.text.setPlainText(f"Failed: {type(e).__name__}: {e}")
+            self.text.setPlainText(tr("Failed: {}: {}", type(e).__name__, e))
 
 
-class ChatsDialog(QDialog):
+class ChatsDialog(theme.Dialog):
     """A tickable list of the account's chats plus buttons that act on the ticked ones.
 
     load() -> coroutine giving [(chat_id, label)]. actions: [(label, start(ids) -> coroutine | None, done(result) -> str)];
@@ -288,7 +292,7 @@ class ChatsDialog(QDialog):
             self.buttons.append(button)
             row.addWidget(button)
         row.addStretch()
-        close = QPushButton("Close")
+        close = QPushButton(tr("Close"))
         close.clicked.connect(self.reject)
         row.addWidget(close)
         layout = QVBoxLayout(self)
@@ -298,17 +302,17 @@ class ChatsDialog(QDialog):
         self.reload()
 
     def reload(self):
-        self.overlay.run(self.load(), "Loading chats…", self.on_loaded)
+        self.overlay.run(self.load(), tr("Loading chats…"), self.on_loaded)
 
     def on_loaded(self, future):
         self.list.clear()
         try:
             chats = future.result()
         except Exception as e:
-            self.list.addItem(f"Could not load chats: {e}")
+            self.list.addItem(tr("Could not load chats: {}", e))
             return
         if not chats:
-            self.list.addItem("Nothing here.")
+            self.list.addItem(tr("Nothing here."))
         for chat_id, label in chats:
             item = QListWidgetItem(label)
             item.setData(Qt.UserRole, chat_id)
@@ -322,12 +326,13 @@ class ChatsDialog(QDialog):
     def on_action(self, label, start, done):
         ids = self.ticked()
         if not ids:
-            QMessageBox.information(self, "Nothing ticked", "Tick at least one chat first.")
+            QMessageBox.information(self, tr("Nothing ticked"), tr("Tick at least one chat first."))
             return
         coro = start(ids)
         if coro is None:
             return
-        self.overlay.run(coro, f"{label.rstrip('…')} — {len(ids)} chat(s)…", lambda f: self.on_done(f, done),
+        self.overlay.run(coro, tr("{} — {} chat(s)…", label.rstrip('…'), len(ids)),
+                         lambda f: self.on_done(f, done),
                          change=True)
 
     def on_done(self, future, done):
@@ -336,101 +341,103 @@ class ChatsDialog(QDialog):
             self.window.log(f"✓ [{name}] {done(future.result())}")
         except Exception as e:
             self.window.log(f"✗ [{name}] {type(e).__name__}: {e}")
-            QMessageBox.warning(self, "Failed", str(e))
+            QMessageBox.warning(self, tr("Failed"), str(e))
         self.reload()
 
 
-class ScheduleDialog(QDialog):
+class ScheduleDialog(theme.Dialog):
     """Queue a post in Telegram's scheduled messages, only for channels/groups the account may post to as admin."""
 
     def __init__(self, window, account: Account):
         super().__init__(window)
         self.window, self.account = window, account
-        self.setWindowTitle(f"Schedule post — {account.name or account.session}")
+        self.setWindowTitle(tr("Schedule post — {}", account.name or account.session))
         self.setMinimumWidth(460)
         self.chat = QComboBox()
         self.text = QPlainTextEdit()
         self.when = QDateTimeEdit(QDateTime.currentDateTime().addSecs(3600), calendarPopup=True,
                                   displayFormat="yyyy-MM-dd HH:mm")
-        self.save = QPushButton("Schedule", objectName="primary", enabled=False)
+        self.save = QPushButton(tr("Schedule"), objectName="primary", enabled=False)
         self.save.clicked.connect(self.on_save)
         form = QFormLayout()
-        form.addRow("Chat", self.chat)
-        form.addRow("Text", self.text)
-        form.addRow("Send at", self.when)
-        form.addRow(QLabel("Telegram sends it at that time even if Omnigram is closed.", objectName="muted"))
+        form.addRow(tr("Chat"), self.chat)
+        form.addRow(tr("Text"), self.text)
+        form.addRow(tr("Send at"), self.when)
+        form.addRow(QLabel(tr("Telegram sends it at that time even if Omnigram is closed."), objectName="muted"))
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.save)
         self.overlay = LoadingOverlay(self, window.run)
         self.overlay.run(window.call(account, telegram.dialogs, "post_messages"),
-                         "Loading the chats this account may post to…", self.on_loaded)
+                         tr("Loading the chats this account may post to…"), self.on_loaded)
 
     def on_loaded(self, future):
         self.chat.clear()
         try:
             chats = future.result()
         except Exception as e:
-            self.chat.addItem(f"Could not load chats: {e}")
+            self.chat.addItem(tr("Could not load chats: {}", e))
             return
         for chat_id, label in chats:
             self.chat.addItem(label, chat_id)
         if not chats:
-            self.chat.addItem("No channel or group where this account may post as admin")
+            self.chat.addItem(tr("No channel or group where this account may post as admin"))
         self.save.setEnabled(bool(chats))
 
     def on_save(self):
         when = self.when.dateTime().toPython().astimezone()
         if not self.text.toPlainText().strip() or when < datetime.now().astimezone() + timedelta(minutes=1):
-            QMessageBox.warning(self, "Schedule post", "Write some text and pick a time at least a minute ahead.")
+            QMessageBox.warning(self, tr("Schedule post"),
+                                tr("Write some text and pick a time at least a minute ahead."))
             return
         self.overlay.run(self.window.call(self.account, telegram.schedule_post, self.chat.currentData(),
-                                          self.text.toPlainText(), when), "Scheduling the post…", self.on_saved,
+                                          self.text.toPlainText(), when), tr("Scheduling the post…"), self.on_saved,
                          change=True)
 
     def on_saved(self, future):
         try:
             future.result()
         except Exception as e:
-            QMessageBox.warning(self, "Could not schedule", str(e))
+            QMessageBox.warning(self, tr("Could not schedule"), str(e))
             return
-        self.window.log(f"✓ [{self.account.name or self.account.session}] post scheduled in "
-                        f"{self.chat.currentText()} for {self.when.dateTime().toString('yyyy-MM-dd HH:mm')}")
+        self.window.log(tr("✓ [{}] post scheduled in "
+                           "{} for {}", self.account.name or self.account.session, self.chat.currentText(),
+                           self.when.dateTime().toString('yyyy-MM-dd HH:mm')))
         self.accept()
 
 
-class ListenerDialog(QDialog):
+class ListenerDialog(theme.Dialog):
     """Word monitoring + auto-responder + channel moderator for one account: one connection, three optional jobs."""
 
     def __init__(self, window, account: Account):
         super().__init__(window)
         self.window, self.account = window, account
         self.key = f"listen/{account.session}"
-        self.setWindowTitle(f"Listener — {account.name or account.session}")
+        self.setWindowTitle(tr("Listener — {}", account.name or account.session))
         self.setMinimumWidth(480)
         saved = json.loads(window.settings.get(self.key, "{}"))
-        self.keywords = QLineEdit(saved.get("keywords", ""), placeholderText="comma-separated; empty = off")
-        self.away = QPlainTextEdit(saved.get("away", ""), placeholderText="empty = off")
+        self.keywords = QLineEdit(saved.get("keywords", ""), placeholderText=tr("comma-separated; empty = off"))
+        self.away = QPlainTextEdit(saved.get("away", ""), placeholderText=tr("empty = off"))
         self.away.setFixedHeight(70)
         self.first_dm = QPlainTextEdit(saved.get("first_dm", ""),
-                                       placeholderText="empty = off; supports {first_name}, {rand: a | b}")
+                                       placeholderText=tr("empty = off; supports {first_name}, {rand: a | b}"))
         self.first_dm.setFixedHeight(70)
-        self.banned = QLineEdit(saved.get("banned", ""), placeholderText="comma-separated; empty = off")
+        self.banned = QLineEdit(saved.get("banned", ""), placeholderText=tr("comma-separated; empty = off"))
         self.toggle = QPushButton(objectName="primary")
         self.toggle.clicked.connect(self.on_toggle)
         form = QFormLayout()
-        form.addRow("Word monitoring", self.keywords)
-        form.addRow(QLabel("Logs incoming messages that contain a keyword, in any chat the account is in.",
+        form.addRow(tr("Word monitoring"), self.keywords)
+        form.addRow(QLabel(tr("Logs incoming messages that contain a keyword, in any chat the account is in."),
                            objectName="muted"))
-        form.addRow("Auto-responder", self.away)
-        form.addRow(QLabel("Replies once per person to incoming private messages (not bots).", objectName="muted"))
-        form.addRow("Link on first DM", self.first_dm)
-        form.addRow(QLabel("Sent instead of the auto-responder text the first time each person writes.",
+        form.addRow(tr("Auto-responder"), self.away)
+        form.addRow(QLabel(tr("Replies once per person to incoming private messages (not bots)."), objectName="muted"))
+        form.addRow(tr("Link on first DM"), self.first_dm)
+        form.addRow(QLabel(tr("Sent instead of the auto-responder text the first time each person writes."),
                            objectName="muted"))
-        form.addRow(QLabel("AI replies moved to the AI autopilot (sidebar → Content → AI autopilot) and "
-                           "the chat window's Draft/Auto modes.", objectName="muted"))
-        form.addRow("Moderator: banned words", self.banned)
-        form.addRow(QLabel("Deletes group messages containing these, where the account may delete messages.",
+        form.addRow(QLabel(tr("AI replies moved to the AI autopilot (All tools → Content → AI autopilot) and "
+                              "the chat window's Draft/Auto modes."), objectName="muted"))
+        form.addRow(tr("Moderator: banned words"), self.banned)
+        form.addRow(QLabel(tr("Deletes group messages containing these, where the account may delete messages."),
                            objectName="muted"))
         layout = QVBoxLayout(self)
         layout.addLayout(form)
@@ -439,7 +446,7 @@ class ListenerDialog(QDialog):
 
     def refresh(self):
         running = self.window.task_running(self.key)
-        self.toggle.setText("Stop" if running else "Start")
+        self.toggle.setText(tr("Stop") if running else tr("Start"))
         for field in (self.keywords, self.away, self.first_dm, self.banned):
             field.setEnabled(not running)
 
@@ -450,13 +457,13 @@ class ListenerDialog(QDialog):
             config = {"keywords": self.keywords.text(), "away": self.away.toPlainText().strip(),
                       "first_dm": self.first_dm.toPlainText().strip(), "banned": self.banned.text()}
             if not any(config.values()):
-                QMessageBox.information(self, "Listener", "Fill in at least one of the jobs.")
+                QMessageBox.information(self, tr("Listener"), tr("Fill in at least one of the jobs."))
                 return
             self.window.settings.set(self.key, json.dumps(config))
             self.window.start_task(self.key, self.window.call(
                 self.account, telegram.listen, telegram.words(config["keywords"]), config["away"],
                 telegram.words(config["banned"]), self.window.emitter(self.account), config["first_dm"]),
-                f"listener [{self.account.name or self.account.session}]")
+                tr("listener [{}]", self.account.name or self.account.session))
         self.refresh()
 
 
@@ -482,43 +489,50 @@ class ProxyPage(QWidget):
         self.pool: list[Proxy] = []
 
         self.table = QTableWidget(0, len(self.COLUMNS), showGrid=False, wordWrap=False)
-        self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        self.table.setHorizontalHeaderLabels([tr(c) for c in self.COLUMNS])
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(34)
         head = self.table.horizontalHeader()
+        head.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         head.setSectionResizeMode(QHeaderView.ResizeToContents)
         for col in (1, 3):  # Name, Host:Port share what's left
             head.setSectionResizeMode(col, QHeaderView.Stretch)
         self.table.doubleClicked.connect(self.edit)
 
-        tools = QGridLayout()
-        for i, (text, icon, name, handler) in enumerate([
-            ("Add", "plus", "", self.add), ("Edit", "pencil", "", self.edit),
-            ("Delete", "trash", "danger", self.delete), ("Ping all", "activity", "", self.ping_all),
-            ("Geo all", "globe", "", self.geo_all), ("Import", "file-input", "", self.import_list),
-            ("Reseat", "shuffle", "", self.reseat),
-        ]):
-            button = QPushButton(icons.get(icon), text, objectName=name)
-            button.clicked.connect(handler)
-            tools.addWidget(button, i // 4, i % 4)
-        tools.setColumnStretch(4, 1)
+        def button(text, handler, name=""):
+            made = QPushButton(text, objectName=name)
+            made.clicked.connect(lambda _=False: handler())
+            return made
+
+        self.need_one = [button(tr("Edit"), self.edit), button(tr("Reseat"), self.reseat),
+                         button(tr("Delete"), self.delete, "danger")]  # what they do needs a chosen proxy
+        self.need_one[1].setToolTip(tr("Move its accounts to the other proxies"))
+        tools = QHBoxLayout()
+        for made in (button(tr("Ping all"), self.ping_all), button(tr("Geo all"), self.geo_all)):
+            tools.addWidget(made)
+        tools.addStretch()
+        for made in self.need_one:
+            tools.addWidget(made)
 
         self.filter = account_filter
         self.filter.setSourceModel(window.model)
         self.filter.setSortRole(Qt.UserRole)
-        self.search = QLineEdit(placeholderText="Search accounts")
+        self.search = QLineEdit(placeholderText=tr("Search accounts"))
         self.show_combo = QComboBox()
         for text, _ in self.SHOW:
-            self.show_combo.addItem(text)
+            self.show_combo.addItem(tr(text))
         self.search.textChanged.connect(self.apply_filter)
         self.show_combo.currentIndexChanged.connect(self.apply_filter)
         self.table.itemSelectionChanged.connect(self.on_pool_selection)
         self.accounts = QTableView(sortingEnabled=True, showGrid=False, wordWrap=False)
         self.accounts.setModel(self.filter)
         self.accounts.setSelectionMode(QAbstractItemView.NoSelection)
+        self.accounts.setItemDelegate(AccountDelegate(self.accounts))
         self.accounts.verticalHeader().hide()
+        self.accounts.verticalHeader().setDefaultSectionSize(34)
         for col in range(window.model.columnCount()):
             self.accounts.setColumnHidden(col, col not in self.ACCOUNT_COLUMNS)
         head = self.accounts.horizontalHeader()
@@ -529,16 +543,18 @@ class ProxyPage(QWidget):
         self.tick_count = QLabel(objectName="muted")
         window.model.dataChanged.connect(lambda *_: self.refresh_ticks())
         window.model.modelReset.connect(self.refresh_ticks)
-        tick_all, tick_none = QPushButton("Tick shown"), QPushButton("Untick shown")
+        tick_all, tick_none = QPushButton(tr("Tick shown")), QPushButton(tr("Untick shown"))
         tick_all.clicked.connect(lambda: self.tick(True))
         tick_none.clicked.connect(lambda: self.tick(False))
 
         left = QVBoxLayout()
-        left.addWidget(QLabel("Proxy pool:"))
+        left.setSpacing(10)
+        left.addWidget(theme.heading(tr("Proxy pool")))
         left.addWidget(self.table, 1)
         left.addLayout(tools)
         right = QVBoxLayout()
-        right.addWidget(QLabel("Accounts (ticks are shared with the Accounts page):"))
+        right.setSpacing(10)
+        right.addWidget(theme.heading(tr("Accounts")))
         account_filters = QHBoxLayout()
         account_filters.addWidget(self.search, 1)
         account_filters.addWidget(self.show_combo)
@@ -549,36 +565,39 @@ class ProxyPage(QWidget):
         ticks.addWidget(tick_none)
         ticks.addWidget(self.tick_count, 1)
         right.addLayout(ticks)
-        panes = QHBoxLayout()
-        panes.addLayout(left, 2)
-        panes.addLayout(right, 1)
 
-        assign = QPushButton("Assign the selected proxy to ticked accounts", objectName="primary")
-        assign.clicked.connect(self.assign)
-        unassign = QPushButton(icons.get("circle-minus"), "Remove proxy from ticked")
-        unassign.clicked.connect(lambda: self.apply([(a, "") for a in self.ticked()]))
-        assign_row = QHBoxLayout()
-        assign_row.addWidget(assign, 1)
-        assign_row.addWidget(unassign, 1)
-
-        spread = QPushButton(icons.get("split"), "Distribute the whole pool over ticked")
-        spread.clicked.connect(self.distribute)
-        self.limit = QSpinBox(minimum=0, maximum=10000, specialValueText="no limit")
+        self.assign_button = QPushButton(tr("Assign the selected proxy to ticked accounts"), objectName="primary")
+        self.assign_button.clicked.connect(self.assign)
+        self.unassign_button = button(tr("Remove proxy from ticked"),
+                                      lambda: self.apply([(a, "") for a in self.ticked()]))
+        self.spread_button = button(tr("Distribute the whole pool over ticked"), self.distribute)
+        self.limit = QSpinBox(minimum=0, maximum=10000, specialValueText=tr("no limit"))
         spread_row = QHBoxLayout()
-        spread_row.addWidget(spread)
-        spread_row.addWidget(QLabel("at most"))
+        spread_row.addWidget(QLabel(tr("at most")))
         spread_row.addWidget(self.limit)
-        spread_row.addWidget(QLabel("accounts per proxy"))
+        spread_row.addWidget(QLabel(tr("accounts per proxy")))
         spread_row.addStretch()
+        for widget in (self.assign_button, self.unassign_button, self.spread_button):
+            right.addWidget(widget)
+        right.addLayout(spread_row)
 
+        panes = QHBoxLayout()
+        panes.setSpacing(28)
+        panes.addLayout(left, 5)
+        panes.addLayout(right, 4)
+        title = QHBoxLayout()
+        title.setSpacing(10)
+        title.addWidget(QLabel(tr("Proxies"), objectName="pageTitle"))
+        title.addStretch()
+        title.addWidget(button(tr("Import"), self.import_list))
+        title.addWidget(button(tr("Add proxy"), self.add))
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 8)
-        layout.addWidget(QLabel("Proxies", objectName="pageTitle"))
-        layout.addWidget(QLabel("Select a proxy on the left, tick accounts on the right, then Assign.",
-                                objectName="muted"))
+        layout.setContentsMargins(24, 20, 24, 16)
+        layout.setSpacing(12)
+        layout.addLayout(title)
+        layout.addWidget(theme.muted(tr("Select a proxy on the left, tick accounts on the right, then Assign. The ticks are "
+                                        "the same as on the Accounts page.")))
         layout.addLayout(panes, 1)
-        layout.addLayout(assign_row)
-        layout.addLayout(spread_row)
         self.refresh_ticks()
 
     # ---- state ----------------------------------------------------------------------------------
@@ -603,18 +622,22 @@ class ProxyPage(QWidget):
         """Rebuild the pool table: O(pool + accounts) once, never per account. Account rows update themselves
         through the shared model."""
         load = Counter(a.proxy for a in self.window.model.accounts)
+        self.window.model.proxy_names = {p.url: p.name for p in self.pool}
         selected = self.selected()
         self.table.setRowCount(len(self.pool))
         for row, p in enumerate(self.pool):
             kind, address = proxies.describe(p.url)
-            ping = "—" if p.ping is None else "fail" if p.ping < 0 else f"{p.ping} ms"
+            ping = "—" if p.ping is None else tr("fail") if p.ping < 0 else tr("{} ms", p.ping)
             for col, value in enumerate([row + 1, p.name or address, kind, address, load[p.url], ping, p.geo or "—"]):
                 cell = QTableWidgetItem(str(value))
                 if col != 1:
-                    cell.setTextAlignment(Qt.AlignCenter)
+                    cell.setForeground(QColor(theme.BAD if col == 5 and p.ping is not None and p.ping < 0 else theme.MUTED))
+                if col == 5 and p.ping is not None and p.ping < 0:
+                    cell.setIcon(theme.mark("failed"))
                 self.table.setItem(row, col, cell)
         if selected in self.pool:
             self.table.selectRow(self.pool.index(selected))
+        self.refresh_buttons()
 
     def apply_filter(self):
         filters = self.SHOW[self.show_combo.currentIndex()][1]
@@ -623,12 +646,22 @@ class ProxyPage(QWidget):
             filters = {"proxy": proxy.url if proxy else "\0none selected"}
         self.filter.set(self.search.text(), filters)
 
+    def refresh_buttons(self):
+        chosen, ticked = self.selected() is not None, bool(self.window.model.checked)
+        for button in self.need_one:
+            button.setEnabled(chosen)
+        self.assign_button.setEnabled(chosen and ticked)
+        self.unassign_button.setEnabled(ticked)
+        self.spread_button.setEnabled(ticked and bool(self.pool))
+
     def on_pool_selection(self):
+        self.refresh_buttons()
         if self.SHOW[self.show_combo.currentIndex()][1] is None:
             self.apply_filter()
 
     def refresh_ticks(self):
-        self.tick_count.setText(f"{len(self.window.model.checked)} ticked")
+        self.tick_count.setText(tr("{} ticked", len(self.window.model.checked)))
+        self.refresh_buttons()
 
     def selected(self) -> Proxy | None:
         rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
@@ -637,7 +670,7 @@ class ProxyPage(QWidget):
     def need_selected(self) -> Proxy | None:
         proxy = self.selected()
         if proxy is None:
-            QMessageBox.information(self, "Proxies", "Select a proxy in the pool first.")
+            QMessageBox.information(self, tr("Proxies"), tr("Select a proxy in the pool first."))
         return proxy
 
     def tick(self, on: bool):
@@ -658,7 +691,7 @@ class ProxyPage(QWidget):
             self.window.model.account_changed(account)
         if changes:
             self.window.changed()
-            self.window.log(f"✓ proxy changed for {len(changes)} account(s)")
+            self.window.log(tr("✓ proxy changed for {} account(s)", len(changes)))
         self.save()
 
     def usable(self, exclude: str = "") -> list[str]:
@@ -668,7 +701,7 @@ class ProxyPage(QWidget):
 
     def ask_proxy(self, title: str, current: Proxy | None = None) -> tuple[str, str] | None:
         text, ok = QInputDialog.getText(
-            self, title, "Proxy: socks5|socks4|http://[user:pass@]host:port, or host:port[:user:pass] (= SOCKS5)",
+            self, title, tr("Proxy: socks5|socks4|http://[user:pass@]host:port, or host:port[:user:pass] (= SOCKS5)"),
             text=current.url if current else "")
         if not ok or not text.strip():
             return None
@@ -678,19 +711,19 @@ class ProxyPage(QWidget):
             QMessageBox.warning(self, title, str(e))
             return None
         if any(p.url == url and p is not current for p in self.pool):
-            QMessageBox.warning(self, title, "That proxy is already in the pool.")
+            QMessageBox.warning(self, title, tr("That proxy is already in the pool."))
             return None
-        name, ok = QInputDialog.getText(self, title, "Name:",
+        name, ok = QInputDialog.getText(self, title, tr("Name:"),
                                         text=current.name if current else proxies.describe(url)[1])
         return (url, name.strip()) if ok else None
 
     def add(self):
-        if answer := self.ask_proxy("Add proxy"):
+        if answer := self.ask_proxy(tr("Add proxy")):
             self.pool.append(Proxy(*answer))
             self.save()
 
     def edit(self):
-        if not (proxy := self.need_selected()) or not (answer := self.ask_proxy("Edit proxy", proxy)):
+        if not (proxy := self.need_selected()) or not (answer := self.ask_proxy(tr("Edit proxy"), proxy)):
             return
         old, (proxy.url, proxy.name) = proxy.url, answer
         if proxy.url != old:
@@ -703,18 +736,20 @@ class ProxyPage(QWidget):
         if not (proxy := self.need_selected()):
             return
         users = [a for a in self.window.model.accounts if a.proxy == proxy.url]
-        note = f"\n{len(users)} account(s) use it and will be left without a proxy." if users else ""
-        if QMessageBox.question(self, "Delete proxy", f"Remove {proxy.name or proxy.url} from the pool?{note}") \
+        note = tr("\n{} account(s) use it and will be left without a proxy.", len(users)) if users else ""
+        if QMessageBox.question(self, tr("Delete proxy"),
+                                tr("Remove {} from the pool?{}", proxy.name or proxies.describe(proxy.url)[1], note)) \
                 != QMessageBox.Yes:
             return
         self.pool.remove(proxy)
         self.apply([(a, "") for a in users])
 
     def import_list(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Import proxy list", "", "Text files (*.txt);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("Import proxy list"), "",
+                                              tr("Text files (*.txt);;All files (*)"))
         if not path:
             return
-        kind, ok = QInputDialog.getItem(self, "Import proxy list", "Type for lines without a scheme:",
+        kind, ok = QInputDialog.getItem(self, tr("Import proxy list"), tr("Type for lines without a scheme:"),
                                         ["SOCKS5", "SOCKS4", "HTTP"], 0, False)
         if not ok:
             return
@@ -731,7 +766,8 @@ class ProxyPage(QWidget):
                 known.add(url)
                 self.pool.append(Proxy(url, proxies.describe(url)[1]))
                 added += 1
-        self.window.log(f"✓ imported {added} proxy/proxies" + (f", skipped {bad} unreadable line(s)" if bad else ""))
+        self.window.log(tr("✓ imported {} proxy/proxies", added)
+                        + (tr(", skipped {} unreadable line(s)", bad) if bad else ""))
         self.save()
 
     # ---- probes ---------------------------------------------------------------------------------
@@ -769,22 +805,22 @@ class ProxyPage(QWidget):
         if not (proxy := self.need_selected()):
             return
         if not (accounts := self.ticked()):
-            QMessageBox.information(self, "Proxies", "Tick at least one account on the right.")
+            QMessageBox.information(self, tr("Proxies"), tr("Tick at least one account on the right."))
             return
         self.apply([(a, proxy.url) for a in accounts])
 
     def spread(self, accounts: list[Account], pool: list[str]):
         """Least-loaded-first over `pool`, respecting the per-proxy limit; reports who didn't fit."""
         if not accounts or not pool:
-            QMessageBox.information(self, "Proxies", "Nothing to do: no accounts, or no working proxies.")
+            QMessageBox.information(self, tr("Proxies"), tr("Nothing to do: no accounts, or no working proxies."))
             return
         moving = {a.session for a in accounts}
         load = Counter(a.proxy for a in self.window.model.accounts if a.session not in moving)
         plan = proxies.distribute([a.session for a in accounts], pool, load, self.limit.value())
         self.apply([(a, plan[a.session]) for a in accounts if a.session in plan])
         if left := len(accounts) - len(plan):
-            QMessageBox.information(self, "Proxies", f"{left} account(s) didn't fit under the per-proxy "
-                                                           "limit and kept their current proxy.")
+            QMessageBox.information(self, tr("Proxies"), tr("{} account(s) didn't fit under the per-proxy "
+                                                              "limit and kept their current proxy.", left))
 
     def distribute(self):
         self.spread(self.ticked(), self.usable())

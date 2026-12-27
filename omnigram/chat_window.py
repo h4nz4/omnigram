@@ -50,15 +50,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from omnigram import ai, autopilot, chat, icons
+from omnigram import ai, autopilot, chat, icons, theme
 from omnigram.ai_dialogs import edit_chat_profile
+from omnigram.i18n import tr
 from omnigram.loading import LoadingOverlay
 from omnigram.store import Account
 
 MSG = Qt.UserRole + 1  # model role carrying the chat.Chat / chat.Msg itself
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-OUT_BUBBLE, IN_BUBBLE = QColor("#2b5278"), QColor("#1f2125")
-TEXT, MUTED, ACCENT = QColor("#e4e6eb"), QColor("#8b8f98"), QColor("#6ab3f3")
+OUT_BUBBLE, IN_BUBBLE = QColor("#2f4aa8"), QColor("#232b6b")
+TEXT, MUTED, ACCENT = QColor(theme.TEXT), QColor(theme.MUTED), QColor(theme.ACCENT)
 
 
 # ---- models ---------------------------------------------------------------------------------------
@@ -214,13 +215,13 @@ class ChatRowDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.Antialiasing)
         r = option.rect
         if option.state & QStyle.State_Selected:
-            painter.fillRect(r, QColor("#1d2533"))
+            painter.fillRect(r, QColor(theme.SELECTED))
         elif option.state & QStyle.State_MouseOver:
-            painter.fillRect(r, QColor("#1a1b1f"))
+            painter.fillRect(r, QColor(theme.HOVER))
         bold = QFont(option.font)
-        bold.setBold(True)
+        bold.setWeight(QFont.DemiBold)
         small = QFont(option.font)
-        small.setPointSizeF(option.font.pointSizeF() * 0.9)
+        small.setPixelSize(13)
         when = _time(c.last_date)
         painter.setFont(small)
         painter.setPen(MUTED)
@@ -234,7 +235,7 @@ class ChatRowDelegate(QStyledItemDelegate):
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(color))
             painter.drawRoundedRect(pill, 8, 8)
-            painter.setPen(QColor("#0d0e10"))
+            painter.setPen(QColor(theme.ON_ACCENT))
             painter.drawText(pill, Qt.AlignCenter, text)
             tag_w += 6
         painter.setFont(bold)
@@ -247,11 +248,11 @@ class ChatRowDelegate(QStyledItemDelegate):
             text = str(c.unread) if c.unread < 1000 else "999+"
             badge_w = max(20, QFontMetrics(small).horizontalAdvance(text) + 12)
             badge = QRectF(r.right() - badge_w - 10, r.top() + 31, badge_w, 18)
-            painter.setBrush(QColor("#3b82f6"))
+            painter.setBrush(QColor(theme.ACCENT))
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(badge, 9, 9)
             painter.setFont(small)
-            painter.setPen(QColor("white"))
+            painter.setPen(QColor(theme.ON_ACCENT))
             painter.drawText(badge, Qt.AlignCenter, text)
         painter.setFont(small)
         painter.setPen(MUTED)
@@ -277,9 +278,9 @@ class BubbleDelegate(QStyledItemDelegate):
 
     def _fonts(self, option):
         small = QFont(option.font)
-        small.setPointSizeF(option.font.pointSizeF() * 0.85)
+        small.setPixelSize(12)
         bold = QFont(option.font)
-        bold.setBold(True)
+        bold.setWeight(QFont.DemiBold)
         return option.font, small, bold
 
     def _doc(self, msg: chat.Msg, font: QFont, width: int) -> QTextDocument:
@@ -323,19 +324,21 @@ class BubbleDelegate(QStyledItemDelegate):
             parts.append(("forward", fm_small.height(), fm_small.horizontalAdvance(msg.forwarded), msg.forwarded))
         if msg.reply_to:
             quoted = self.model.find(msg.reply_to)
-            line = f"{(quoted.sender or 'You') if quoted else 'Reply'}: {chat.preview(quoted) if quoted else '…'}"
+            who = (quoted.sender or tr("You")) if quoted else tr("Reply")
+            line = f"{who}: {chat.preview(quoted) if quoted else '…'}"
             parts.append(("reply", fm_small.height() + 6, min(max_inner, fm_small.horizontalAdvance(line) + 12),
                           line))
         if msg.has_thumb:
             size = self._thumb_size(msg)
             parts.append(("thumb", size.height(), size.width(), None))
         elif msg.media:
-            label = ("⬇  " if msg.media not in ("location", "contact", "poll") else "") + msg.media_label
-            parts.append(("media", fm.height() + 4, fm.horizontalAdvance(label), label))
+            label = chat.shown_label(msg)
+            icon_w = 0 if msg.media in ("location", "contact", "poll") else 22
+            parts.append(("media", fm.height() + 4, fm.horizontalAdvance(label) + icon_w, label))
         if msg.text:
             doc = self._doc(msg, font, max_inner)
             parts.append(("text", int(doc.size().height()), int(doc.textWidth()), doc))
-        footer = _time(msg.date) + ("  edited" if msg.edited else "")
+        footer = _time(msg.date) + (tr("  edited") if msg.edited else "")
         footer_w = fm_small.horizontalAdvance(footer)
         inner_w = max([p[2] for p in parts] + [footer_w])
         inner_h = sum(p[1] for p in parts) + self.GAP * max(0, len(parts) - 1) + fm_small.height() + 2
@@ -363,7 +366,7 @@ class BubbleDelegate(QStyledItemDelegate):
             w = QFontMetrics(small).horizontalAdvance(label) + 20
             pill = QRectF(r.center().x() - w / 2, top + 8, w, 20)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#1a1b1f"))
+            painter.setBrush(QColor(theme.RAIL))
             painter.drawRoundedRect(pill, 10, 10)
             painter.setPen(MUTED)
             painter.drawText(pill, Qt.AlignCenter, label)
@@ -379,6 +382,7 @@ class BubbleDelegate(QStyledItemDelegate):
             painter.setPen(ACCENT)
             painter.drawPath(path)
         x, y = int(bubble.left()) + self.PAD, int(bubble.top()) + self.PAD
+        link = TEXT if msg.out else ACCENT  # the accent is too close to the blue of your own bubbles
         for kind, height, width, payload in lay["parts"]:
             if kind == "sender":
                 painter.setFont(bold)
@@ -386,12 +390,12 @@ class BubbleDelegate(QStyledItemDelegate):
                 painter.drawText(QRect(x, y, width + 2, height), Qt.AlignLeft, payload)
             elif kind == "forward":
                 painter.setFont(small)
-                painter.setPen(ACCENT)
+                painter.setPen(link)
                 painter.drawText(QRect(x, y, width + 2, height), Qt.AlignLeft, payload)
             elif kind == "reply":
-                painter.fillRect(QRect(x, y + 2, 3, height - 4), ACCENT)
+                painter.fillRect(QRect(x, y + 2, 3, height - 4), link)
                 painter.setFont(small)
-                painter.setPen(MUTED)
+                painter.setPen(QColor("#cdd6ff") if msg.out else MUTED)
                 painter.drawText(QRect(x + 9, y + 2, width - 9, height - 4), Qt.AlignLeft | Qt.AlignVCenter,
                                  QFontMetrics(small).elidedText(payload, Qt.ElideRight, width - 9))
             elif kind == "thumb":
@@ -405,25 +409,29 @@ class BubbleDelegate(QStyledItemDelegate):
                     painter.drawPixmap(area, pixmap)
                     painter.restore()
                 else:
-                    painter.fillPath(clip, QColor("#15161a"))
+                    painter.fillPath(clip, QColor(theme.FIELD))
                     painter.setFont(small)
                     painter.setPen(MUTED)
-                    painter.drawText(area, Qt.AlignCenter, msg.media_label)
+                    painter.drawText(area, Qt.AlignCenter, chat.shown_label(msg))
                 if msg.media in ("video", "gif", "document"):
                     painter.setFont(small)
                     tag = QRect(area.left() + 6, area.top() + 6, QFontMetrics(small).horizontalAdvance(
-                        msg.media_label) + 12, 18)
+                        chat.shown_label(msg)) + 12, 18)
                     painter.setPen(Qt.NoPen)
-                    painter.setBrush(QColor(0, 0, 0, 150))
+                    painter.setBrush(QColor(13, 18, 54, 200))
                     painter.drawRoundedRect(tag, 9, 9)
                     painter.setPen(QColor("white"))
-                    painter.drawText(tag, Qt.AlignCenter, msg.media_label)
+                    painter.drawText(tag, Qt.AlignCenter, chat.shown_label(msg))
                 self.media_rects[msg.id] = area.translated(-r.left(), -r.top())
             elif kind == "media":
                 painter.setFont(font)
-                painter.setPen(ACCENT)
+                painter.setPen(link)
                 area = QRect(x, y, width + 2, height)
+                if msg.media not in ("location", "contact", "poll"):  # these have no file to download
+                    icons.get("download", link.name()).paint(painter, QRect(x, y + (height - 16) // 2, 16, 16))
+                    area.setLeft(x + 22)
                 painter.drawText(area, Qt.AlignLeft | Qt.AlignVCenter, payload)
+                area.setLeft(x)
                 self.media_rects[msg.id] = area.translated(-r.left(), -r.top())
             elif kind == "text":
                 painter.save()
@@ -434,7 +442,7 @@ class BubbleDelegate(QStyledItemDelegate):
                 painter.restore()
             y += height + self.GAP
         painter.setFont(small)
-        painter.setPen(QColor("#a9c7e6") if msg.out else MUTED)
+        painter.setPen(QColor("#cdd6ff") if msg.out else MUTED)
         foot_h = QFontMetrics(small).height()
         painter.drawText(QRect(int(bubble.right()) - self.PAD - lay["inner"].width(),
                                int(bubble.bottom()) - self.PAD - foot_h, lay["inner"].width(), foot_h),
@@ -448,7 +456,7 @@ class Composer(QPlainTextEdit):
     """Enter sends, Shift+Enter makes a new line."""
 
     def __init__(self, on_send):
-        super().__init__(placeholderText="Write a message…", objectName="composer")
+        super().__init__(placeholderText=tr("Write a message…"), objectName="composer")
         self.on_send = on_send
         self.setFixedHeight(64)
 
@@ -474,12 +482,13 @@ class ChatWindow(QWidget):
         self.thumb_queue: list[chat.Msg] = []
         self.thumb_busy = False
         self.transfers: dict[str, object] = {}  # progress label ("Uploading x.mp4") -> its future, while running
+        self.transfer_texts: dict[str, str] = {}  # progress label -> the same in the interface language
         # AI (autopilot.py): per-chat Off/Draft/Auto, profiles in ai.ProfileStore
         self.ai_path = window.ai_store_path(account)
         self.badges: dict[int, tuple[str, str]] = {}  # chat id -> AI tag in the chat list
         self.app_closing = self.failed = self.offline = False
         name = account.name or account.session
-        self.setWindowTitle(f"Chats — {name}")
+        self.setWindowTitle(tr("Chats — {}", name))
         self.setWindowIcon(icons.get("message-circle-more"))
         self.resize(1000, 700)
         self.downloads = window.store.sessions.parent / "downloads" / account.session
@@ -488,7 +497,7 @@ class ChatWindow(QWidget):
         self.chats = ChatListModel()
         self.chat_filter = QSortFilterProxyModel(filterCaseSensitivity=Qt.CaseInsensitive)
         self.chat_filter.setSourceModel(self.chats)
-        self.search = QLineEdit(placeholderText="Search loaded chats")
+        self.search = QLineEdit(placeholderText=tr("Search loaded chats"))
         self.search.addAction(icons.get("search"), QLineEdit.LeadingPosition)
         self.search.textChanged.connect(self.chat_filter.setFilterFixedString)
         self.chat_list = QListView(uniformItemSizes=True, mouseTracking=True)
@@ -497,25 +506,28 @@ class ChatWindow(QWidget):
         self.chat_list.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.chat_list.selectionModel().currentChanged.connect(self.on_chat_selected)
         self.chat_list.verticalScrollBar().valueChanged.connect(self.on_chat_scroll)
-        left = QWidget()
+        left = QWidget(objectName="rail")
+        left.setAttribute(Qt.WA_StyledBackground)
         left_box = QVBoxLayout(left)
-        left_box.setContentsMargins(8, 8, 0, 8)
+        left_box.setContentsMargins(12, 12, 12, 8)
+        left_box.setSpacing(10)
         left_box.addWidget(self.search)
         left_box.addWidget(self.chat_list, 1)
 
         # right: conversation
-        self.title = QLabel("Select a chat", objectName="pageTitle")
+        self.title = QLabel(tr("Select a chat"), objectName="panelTitle")
         self.status = QLabel(objectName="muted")
-        self.mark_read = QCheckBox("Mark as read")
-        self.mark_read.setToolTip("Off: reading here doesn't show 'seen' to the other side. Sending always marks "
-                                  "the chat as read.")
+        self.mark_read = QCheckBox(tr("Mark as read"))
+        self.mark_read.setToolTip(tr("Off: reading here doesn't show 'seen' to the other side. Sending always marks "
+                                     "the chat as read."))
         self.mark_read.toggled.connect(self.on_mark_read_toggled)
         open_folder = QPushButton(icons.get("folder-open"), "")
-        open_folder.setToolTip("Open this account's downloads folder")
+        open_folder.setToolTip(tr("Open this account's downloads folder"))
+        open_folder.setAccessibleName(open_folder.toolTip())
         open_folder.clicked.connect(self.open_downloads)
         head = QHBoxLayout()
-        self.cancel_transfer = QPushButton(icons.get("x"), "Cancel")
-        self.cancel_transfer.setToolTip("Stop the upload or download in progress")
+        self.cancel_transfer = QPushButton(icons.get("x"), tr("Cancel"))
+        self.cancel_transfer.setToolTip(tr("Stop the upload or download in progress"))
         self.cancel_transfer.clicked.connect(self.cancel_transfers)
         self.cancel_transfer.hide()
         head.addWidget(self.title, 1)
@@ -525,16 +537,16 @@ class ChatWindow(QWidget):
         head.addWidget(open_folder)
 
         self.ai_mode = QComboBox()
-        for mode, label in (("off", "AI: off"), ("draft", "AI: draft"), ("auto", "AI: auto")):
+        for mode, label in (("off", tr("AI: off")), ("draft", tr("AI: draft")), ("auto", tr("AI: auto"))):
             self.ai_mode.addItem(icons.get("sparkles"), label, mode)
-        self.ai_mode.setToolTip("Draft: the AI suggests a reply, you send it. Auto: it replies on its own.")
+        self.ai_mode.setToolTip(tr("Draft: the AI suggests a reply, you send it. Auto: it replies on its own."))
         self.ai_mode.currentIndexChanged.connect(self.on_ai_mode)
-        ai_settings = QPushButton(icons.get("sliders-horizontal"), "AI settings…")
+        ai_settings = QPushButton(icons.get("sliders-horizontal"), tr("AI settings…"))
         ai_settings.clicked.connect(self.open_ai_settings)
-        self.ai_flag = QLabel(wordWrap=True)
-        self.ai_flag.setStyleSheet("color: #f59e0b")
-        self.ai_resume = QPushButton(icons.get("play"), "Resume Auto")
+        self.ai_flag = QLabel(objectName="needsYou", wordWrap=True)
+        self.ai_resume = QPushButton(icons.get("play"), tr("Resume Auto"))
         self.ai_resume.clicked.connect(self.resume_auto)
+        self.ai_resume.hide()
         self.ai_bar = QWidget()
         ai_row = QHBoxLayout(self.ai_bar)
         ai_row.setContentsMargins(0, 0, 0, 0)
@@ -564,20 +576,24 @@ class ChatWindow(QWidget):
         bar.setContentsMargins(4, 0, 4, 0)
         self.context_label = QLabel(objectName="muted")
         cancel_context = QPushButton(icons.get("x"), "")
-        cancel_context.setToolTip("Cancel")
+        cancel_context.setToolTip(tr("Cancel"))
+        cancel_context.setAccessibleName(cancel_context.toolTip())
         cancel_context.clicked.connect(self.clear_context)
         bar.addWidget(self.context_label, 1)
         bar.addWidget(cancel_context)
         self.context_bar.hide()
         self.composer = Composer(self.send)
         self.attach = QPushButton(icons.get("paperclip"), "")
-        self.attach.setToolTip("Attach a photo or file")
+        self.attach.setToolTip(tr("Attach a photo or file"))
+        self.attach.setAccessibleName(self.attach.toolTip())
         self.attach.clicked.connect(self.on_attach)
-        self.send_button = QPushButton(icons.get("send-horizontal"), "", objectName="primary")
-        self.send_button.setToolTip("Send (Enter)")
+        self.send_button = QPushButton(icons.get("send-horizontal", theme.ON_ACCENT), "", objectName="primary")
+        self.send_button.setToolTip(tr("Send (Enter)"))
+        self.send_button.setAccessibleName(self.send_button.toolTip())
         self.send_button.clicked.connect(self.send)
         self.draft_button = QPushButton(icons.get("sparkles"), "")
-        self.draft_button.setToolTip("Draft a reply with AI (you review it before sending)")
+        self.draft_button.setToolTip(tr("Draft a reply with AI (you review it before sending)"))
+        self.draft_button.setAccessibleName(self.draft_button.toolTip())
         self.draft_button.clicked.connect(lambda: self.draft_reply())
         composer_row = QHBoxLayout()
         composer_row.addWidget(self.attach, 0, Qt.AlignBottom)
@@ -593,7 +609,8 @@ class ChatWindow(QWidget):
 
         self.right = QWidget()
         right_box = QVBoxLayout(self.right)
-        right_box.setContentsMargins(8, 8, 8, 8)
+        right_box.setContentsMargins(20, 14, 20, 14)
+        right_box.setSpacing(10)
         right_box.addLayout(head)
         right_box.addWidget(self.ai_bar)
         right_box.addWidget(self.view, 1)
@@ -614,8 +631,8 @@ class ChatWindow(QWidget):
         # The account's shared connection (telegram.Link): Auto chats are answered on it (telegram.Responder),
         # by this window's handle or a running autopilot alike; ("ai", …) events say what the AI did.
         self.client = window.chat_client(account, self.emit_event)
-        self.future = window.start_task(self.key, self.client.run(), f"chats [{name}]", on_done=self.on_ended)
-        self.overlay.run(self.client.ready(), "Connecting…", self.on_ready)
+        self.future = window.start_task(self.key, self.client.run(), tr("chats [{}]", name), on_done=self.on_ended)
+        self.overlay.run(self.client.ready(), tr("Connecting…"), self.on_ready)
         self.refresh_badges()
 
     # ---- plumbing -------------------------------------------------------------------------------
@@ -643,8 +660,9 @@ class ChatWindow(QWidget):
         auto = ai.ProfileStore.load(self.ai_path).auto_chats()
         hand_over = (auto and not self.app_closing and not self.failed and self.window.ai_config().ready and
                      not self.window.task_running(f"autopilot/{self.account.session}") and
-                     QMessageBox.question(self, "Chats", f"{len(auto)} chat(s) are on AI Auto. Keep answering them "
-                                                         "in the background (AI autopilot)?") == QMessageBox.Yes)
+                     QMessageBox.question(self, tr("Chats"), tr("{} chat(s) are on AI Auto. Keep answering them "
+                                                            "in the background (AI autopilot)?",
+                                                            len(auto))) == QMessageBox.Yes)
         self.closed = True
         if hand_over:  # first, so the shared connection is handed over instead of closed and reopened
             self.window.hand_over_to_autopilot(self.account)
@@ -658,7 +676,7 @@ class ChatWindow(QWidget):
             return
         error = None if self.future.cancelled() else self.future.exception()
         if error is not None and not self.overlay.busy:  # while connecting, on_ready reports it instead
-            QMessageBox.warning(self, "Chats", f"The connection ended: {type(error).__name__}: {error}")
+            QMessageBox.warning(self, tr("Chats"), tr("The connection ended: {}: {}", type(error).__name__, error))
         if error is not None:
             self.failed = True
             self.close()
@@ -667,7 +685,7 @@ class ChatWindow(QWidget):
         try:
             future.result()
         except Exception as e:
-            QMessageBox.warning(self, "Chats", f"Could not connect: {e}")
+            QMessageBox.warning(self, tr("Chats"), tr("Could not connect: {}", e))
             self.failed = True
             self.close()
             return
@@ -681,11 +699,11 @@ class ChatWindow(QWidget):
             try:
                 chats, self.more_chats = future.result()
             except Exception as e:
-                self.status.setText(f"✗ Could not load chats: {e}")
+                self.status.setText(tr("✗ Could not load chats: {}", e))
                 return
             self.chats.reset(chats)
 
-        self.chat_overlay.run(self.client.dialogs(), "Loading chats…", done)
+        self.chat_overlay.run(self.client.dialogs(), tr("Loading chats…"), done)
 
     def load_more_chats(self):
         self.loading_chats = True
@@ -723,7 +741,7 @@ class ChatWindow(QWidget):
         self.clear_context()
         self.title.setText(c.title)
         self.input_area.setEnabled(c.can_send and not self.offline)
-        self.composer.setPlaceholderText("Write a message…" if c.can_send else "Only admins can post here")
+        self.composer.setPlaceholderText(tr("Write a message…") if c.can_send else tr("Only admins can post here"))
         self.no_older = False
         self.messages.reset([])
         self.thumb_queue = []
@@ -734,7 +752,7 @@ class ChatWindow(QWidget):
             try:
                 msgs = future.result()
             except Exception as e:
-                self.status.setText(f"✗ Could not load messages: {e}")
+                self.status.setText(tr("✗ Could not load messages: {}", e))
                 return
             if self.current is not c:
                 return
@@ -747,7 +765,7 @@ class ChatWindow(QWidget):
             if msgs and not msgs[-1].out and self.mode_of(c.id) == "draft" and not self.composer.toPlainText():
                 self.draft_reply(automatic=True)
 
-        self.history_overlay.run(self.client.history(c.id), f"Loading {c.title}…", done)
+        self.history_overlay.run(self.client.history(c.id), tr("Loading {}…", c.title), done)
 
     def read(self, c: chat.Chat, max_id: int):
         self.call(self.client.mark_read(c.id, max_id), lambda _: self.chats.set_unread(c.id, 0))
@@ -800,9 +818,13 @@ class ChatWindow(QWidget):
             data = None if future.cancelled() or future.exception() else future.result()
             image = QImage.fromData(data) if data else QImage()
             if not image.isNull():
+                bar = self.view.verticalScrollBar()
+                at_bottom = bar.value() >= bar.maximum() - 20
                 index = self.messages.set_thumb(msg.id, QPixmap.fromImage(image))
                 if index.isValid():
                     self.bubbles.sizeHintChanged.emit(index)  # the real preview's size replaces the placeholder
+                    if at_bottom:  # and mustn't push the newest message out of view
+                        self.view.scrollToBottom()
             self.next_thumb()
 
         self.window.run(self.client.thumbnail(msg.chat_id, msg.id), done)
@@ -819,7 +841,7 @@ class ChatWindow(QWidget):
         if kind == "progress":
             label, fraction = payload
             if label in self.transfers:  # a cancelled transfer's last progress may still arrive: ignore it
-                self.status.setText(f"{label} {fraction:.0%}")
+                self.status.setText(f"{self.transfer_texts[label]} {fraction:.0%}")
             return
         if kind == "deleted":
             chat_id, ids = payload
@@ -852,7 +874,7 @@ class ChatWindow(QWidget):
         """Offline: keep what's loaded, block sending. Back online: what arrived meanwhile shows after a refresh."""
         self.offline = not online
         self.input_area.setEnabled(online and bool(self.current and self.current.can_send))
-        self.status.setText("" if online else "Server offline — reconnecting…")
+        self.status.setText("" if online else tr("Server offline — reconnecting…"))
         if online:
             self.refresh_top_chats()
             if self.current:
@@ -871,12 +893,16 @@ class ChatWindow(QWidget):
         row = self.chats.row_of(chat_id)
         return self.chats.chats[row].title if row >= 0 else str(chat_id)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        theme.tint_title_bar(self)
+
     def refresh_badges(self):
-        tags = {"auto": ("AUTO", "#22c55e"), "draft": ("DRAFT", "#6ab3f3")}
+        tags = {"auto": (tr("AUTO"), theme.GOOD), "draft": (tr("DRAFT"), theme.ACCENT)}
         store, badges = self.store(), {}
         for chat_id, entry in store.chats.items():
             if entry.get("state", {}).get("flag"):
-                badges[int(chat_id)] = ("⚑", "#f59e0b")
+                badges[int(chat_id)] = (tr("YOUR TURN"), theme.NEEDS_YOU)
             elif (mode := entry.get("profile", {}).get("mode")) in tags:
                 badges[int(chat_id)] = tags[mode]
         self.badges = badges
@@ -890,14 +916,15 @@ class ChatWindow(QWidget):
         self.ai_mode.blockSignals(True)
         self.ai_mode.setCurrentIndex(max(0, self.ai_mode.findData(mode)))
         self.ai_mode.blockSignals(False)
-        text = f"⚑ {state.flag}" if state.flag else "Paused — you took over" if state.paused and mode == "auto" else ""
+        paused = tr("Paused — you took over") if state.paused and mode == "auto" else ""
+        text = state.flag or paused
         self.ai_flag.setText(text)
         self.ai_resume.setVisible(mode == "auto" and (state.paused or bool(state.flag)))
 
     def ai_ready(self) -> bool:
         if self.window.ai_config().ready:
             return True
-        QMessageBox.information(self, "AI", "Set up an AI provider first: Settings → AI.")
+        QMessageBox.information(self, tr("AI"), tr("Set up an AI provider first: Settings → AI."))
         return False
 
     def on_ai_mode(self):
@@ -908,7 +935,7 @@ class ChatWindow(QWidget):
             self.show_ai_state()
             return
         if mode == "auto" and (why := self.window.group_auto_refusal(self.account, c)):
-            QMessageBox.information(self, "AI", why)
+            QMessageBox.information(self, tr("AI"), why)
             self.show_ai_state()
             return
 
@@ -955,7 +982,7 @@ class ChatWindow(QWidget):
         if not config.ready:
             return
         self.draft_button.setEnabled(False)
-        self.status.setText("✨ Drafting…")
+        self.status.setText(tr("✨ Drafting…"))
 
         def done(future):
             self.draft_button.setEnabled(True)
@@ -964,7 +991,7 @@ class ChatWindow(QWidget):
             try:
                 outcome = future.result()
             except Exception as e:
-                self.status.setText(f"✗ Draft failed: {e}")
+                self.status.setText(tr("✗ Draft failed: {}", e))
                 return
             if outcome.action == "handoff":
                 self.status.setText(f"✨ {outcome.reason}")
@@ -972,7 +999,7 @@ class ChatWindow(QWidget):
             if not automatic or not self.composer.toPlainText():
                 self.composer.setPlainText(outcome.draft)
                 self.composer.setFocus()
-            self.status.setText(f"⚠ Check the draft: {'; '.join(outcome.warnings)}" if outcome.warnings else "")
+            self.status.setText(tr("⚠ Check the draft: {}", '; '.join(outcome.warnings)) if outcome.warnings else "")
 
         self.window.run(autopilot.draft(config, self.store().profile(c.id), c.title, list(self.messages.msgs),
                                         group=c.kind == "group"), done)
@@ -1020,7 +1047,7 @@ class ChatWindow(QWidget):
         else:
             coro = self.client.send_text(c.id, text, self.reply_to.id if self.reply_to else None)
         self.send_button.setEnabled(False)
-        self.status.setText("Sending…")
+        self.status.setText(tr("Sending…"))
 
         def done(future):
             self.send_button.setEnabled(True)
@@ -1051,15 +1078,15 @@ class ChatWindow(QWidget):
     def on_attach(self):
         if not self.current:
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Attach a photo or file")
+        path, _ = QFileDialog.getOpenFileName(self, tr("Attach a photo or file"))
         if not path:
             return
         compress = False
         if Path(path).suffix.lower() in IMAGE_SUFFIXES:
-            box = QMessageBox(QMessageBox.Question, "Send picture", f"How should {Path(path).name} be sent?",
+            box = QMessageBox(QMessageBox.Question, tr("Send picture"), tr("How should {} be sent?", Path(path).name),
                               parent=self)
-            photo = box.addButton("Photo (compressed)", QMessageBox.AcceptRole)
-            box.addButton("File (original)", QMessageBox.AcceptRole)
+            photo = box.addButton(tr("Photo (compressed)"), QMessageBox.AcceptRole)
+            box.addButton(tr("File (original)"), QMessageBox.AcceptRole)
             cancel = box.addButton(QMessageBox.Cancel)
             box.setDefaultButton(photo)
             box.exec()
@@ -1080,15 +1107,17 @@ class ChatWindow(QWidget):
             self.after_sent(c, msg)
             self.queue_thumbs([msg])
 
-        self.transfer(f"Uploading {Path(path).name}", self.client.send_file(c.id, path, caption, compress, reply),
-                      done, lambda: self.attach.setEnabled(True))
+        name = Path(path).name
+        self.transfer(f"Uploading {name}", tr("Uploading {}", name), self.client.send_file(
+            c.id, path, caption, compress, reply), done, lambda: self.attach.setEnabled(True))
 
     # ---- transfers (uploads and downloads can be cancelled) --------------------------------------
 
-    def transfer(self, label: str, coro, on_done, on_end=lambda: None):
-        """Run an upload/download with a Cancel button. `label` must match the ChatClient's progress label.
-        on_done(result) on success; on_end() however it ends (success, failure or cancel)."""
-        self.status.setText(f"{label}…")
+    def transfer(self, label: str, text: str, coro, on_done, on_end=lambda: None):
+        """Run an upload/download with a Cancel button. `label` must match the ChatClient's progress label;
+        `text` is what the user sees. on_done(result) on success; on_end() however it ends (success, failure, cancel)."""
+        self.transfer_texts[label] = text
+        self.status.setText(f"{text}…")
 
         def done(future):
             self.transfers.pop(label, None)
@@ -1101,7 +1130,7 @@ class ChatWindow(QWidget):
             try:
                 result = future.result()
             except Exception as e:
-                self.status.setText(f"✗ {label} failed: {e}")
+                self.status.setText(tr("✗ {} failed: {}", text, e))
                 return
             self.status.setText("")
             on_done(result)
@@ -1117,8 +1146,8 @@ class ChatWindow(QWidget):
             future.cancel()
         self.transfers.clear()
         self.cancel_transfer.hide()
-        self.status.setText("Upload cancelled — if it had already finished it may still appear" if uploading
-                            else "Download cancelled")
+        self.status.setText(tr("Upload cancelled — if it had already finished it may still appear") if uploading
+                            else tr("Download cancelled"))
 
     # ---- message actions ------------------------------------------------------------------------
 
@@ -1132,36 +1161,36 @@ class ChatWindow(QWidget):
             return
         menu = QMenu(self)
         if self.current.can_send:
-            menu.addAction(icons.get("reply"), "Reply", lambda: self.start_reply(msg))
+            menu.addAction(icons.get("reply"), tr("Reply"), lambda: self.start_reply(msg))
         if msg.text:
-            menu.addAction(icons.get("copy"), "Copy text", lambda: QGuiApplication.clipboard().setText(msg.text))
+            menu.addAction(icons.get("copy"), tr("Copy text"), lambda: QGuiApplication.clipboard().setText(msg.text))
         if msg.media and msg.media not in ("location", "contact", "poll"):
-            menu.addAction(icons.get("download"), "Download", lambda: self.download(msg))
+            menu.addAction(icons.get("download"), tr("Download"), lambda: self.download(msg))
         if msg.out:
             if msg.text or not msg.media:
-                menu.addAction(icons.get("pencil"), "Edit", lambda: self.start_edit(msg))
-            menu.addAction(icons.get("trash"), "Delete…", lambda: self.delete(msg))
+                menu.addAction(icons.get("pencil"), tr("Edit"), lambda: self.start_edit(msg))
+            menu.addAction(icons.get("trash"), tr("Delete…"), lambda: self.delete(msg))
         menu.exec(self.view.viewport().mapToGlobal(pos))
 
     def start_reply(self, msg: chat.Msg):
         self.editing = None
         self.reply_to = msg
-        self.set_context(f"Replying to {msg.sender or 'yourself'}: {chat.preview(msg)}")
+        self.set_context(tr("Replying to {}: {}", msg.sender or tr('yourself'), chat.preview(msg)))
 
     def start_edit(self, msg: chat.Msg):
         self.reply_to = None
         self.editing = msg
         self.composer.setPlainText(msg.text)
-        self.set_context(f"Editing: {chat.preview(msg)}")
+        self.set_context(tr("Editing: {}", chat.preview(msg)))
 
     def delete(self, msg: chat.Msg):
         c = self.current
-        box = QMessageBox(QMessageBox.Question, "Delete message", "Delete this message?", parent=self)
-        everyone = QCheckBox("Also delete for the other side" if c.kind in ("user", "bot") else
-                             "Delete for everyone", box)
+        box = QMessageBox(QMessageBox.Question, tr("Delete message"), tr("Delete this message?"), parent=self)
+        everyone = QCheckBox(tr("Also delete for the other side") if c.kind in ("user", "bot") else
+                             tr("Delete for everyone"), box)
         everyone.setChecked(c.kind in ("user", "bot"))  # Telegram's own default in private chats
         box.setCheckBox(everyone)
-        delete = box.addButton("Delete", QMessageBox.DestructiveRole)
+        delete = box.addButton(tr("Delete"), QMessageBox.DestructiveRole)
         box.addButton(QMessageBox.Cancel)
         box.exec()
         if box.clickedButton() is not delete:
@@ -1179,8 +1208,9 @@ class ChatWindow(QWidget):
             self.download(msg)
 
     def download(self, msg: chat.Msg):
-        self.transfer(f"Downloading {msg.media_label or 'file'}", self.client.download(msg.chat_id, msg.id,
-                                                                                       self.downloads),
+        self.transfer(f"Downloading {msg.media_label or 'file'}",
+                      tr("Downloading {}", chat.shown_label(msg) or tr("file")),
+                      self.client.download(msg.chat_id, msg.id, self.downloads),
                       lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
 
     def open_downloads(self):

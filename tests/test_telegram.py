@@ -35,9 +35,18 @@ def test_parse_participants_passes_search_as_str(monkeypatch):
     seen = {}
 
     class FakeClient:
-        async def get_participants(self, chat_id, limit=None, search=""):
+        total = 0
+
+        async def get_input_entity(self, peer):
+            return peer
+
+        def iter_participants(self, chat_id, limit=None, search=""):
             seen.update(chat_id=chat_id, limit=limit, search=search)
-            return []
+            return self
+
+        async def __aiter__(self):
+            return
+            yield
 
     class FakeContext:
         async def __aenter__(self):
@@ -51,8 +60,9 @@ def test_parse_participants_passes_search_as_str(monkeypatch):
 
     monkeypatch.setattr(tg, "_client", lambda *a, **k: FakeContext())
     monkeypatch.setattr(tg, "_authorized", fake_authorized)
-    assert asyncio.run(tg.parse_participants(Path("x.session"), 1, "hash", "", 42, limit=0, search="")) == []
-    assert seen == {"chat_id": 42, "limit": None, "search": ""}
+    assert asyncio.run(tg.parse_participants(Path("x.session"), 1, "hash", "", 42, limit=0, search="")) == {
+        "users": [], "total": 0, "why": "Telegram hides this chat's member list"}
+    assert seen["chat_id"] == 42 and seen["limit"] >= 10**9  # no engine, no limit
     assert isinstance(seen["search"], str)  # None is what broke it
 
 
@@ -70,7 +80,7 @@ def test_check_numbers_never_imports_the_accounts_own_number(monkeypatch):
 
     class FakeClient:
         async def get_me(self):
-            return SimpleNamespace(id=7, phone="84993297918", username="me_user",
+            return SimpleNamespace(id=7, phone="15555550123", username="me_user",
                                    first_name="Me", last_name="Self")
 
         async def __call__(self, request):
@@ -98,7 +108,7 @@ def test_check_numbers_never_imports_the_accounts_own_number(monkeypatch):
     monkeypatch.setattr(tg, "_client", lambda *a, **k: FakeContext())
     monkeypatch.setattr(tg, "_authorized", fake_authorized)
     rows = asyncio.run(tg.check_numbers(Path("x.session"), 1, "hash", "",
-                                        ["+84993297918", "+15555550100"]))
+                                        ["+15555550123", "+15555550100"]))
     assert imported == ["15555550100"], f"own number must not be imported, imported={imported}"
     own, other = rows
     assert own["registered"] is True and own["self"] is True and own["id"] == 7

@@ -9,6 +9,7 @@ import threading
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -17,7 +18,8 @@ from telethon import TelegramClient, errors, events, functions, types
 from telethon.sessions import StringSession
 from telethon.tl.types.account import Password
 
-from omnigram import ai, autopilot, chat
+from omnigram import ai, autopilot, broadcast, chat, limits, optout, runs
+from omnigram.i18n import tr
 from omnigram.templates import render
 
 LOOP = asyncio.new_event_loop()
@@ -38,7 +40,8 @@ async def _connect(client: TelegramClient):
             await client.connect()
     except TimeoutError:
         await client.disconnect()
-        raise TimeoutError(f"Telegram didn't answer within {CONNECT_TIMEOUT} s — is the proxy working?") from None
+        raise TimeoutError(tr("Telegram didn't answer within {} s — is the proxy working?",
+                              CONNECT_TIMEOUT)) from None
 
 
 _STARTED = threading.Event()
@@ -57,7 +60,7 @@ def parse_proxy(url: str) -> dict | None:
         return None
     u = urlsplit(url)
     if u.scheme not in PROXY_SCHEMES or not u.hostname or not u.port:
-        raise ValueError(f"expected {'|'.join(PROXY_SCHEMES)}://[user:pass@]host:port, got {url!r}")
+        raise ValueError(tr("expected {}://[user:pass@]host:port, got {!r}", '|'.join(PROXY_SCHEMES), url))
     return {"proxy_type": u.scheme, "addr": u.hostname, "port": u.port,  # credentials may be %-encoded
             "username": u.username and unquote(u.username), "password": u.password and unquote(u.password),
             "rdns": True}
@@ -79,6 +82,109 @@ class NotAuthorized(Exception):
     """Raised by the functions below when the session is no longer logged in."""
 
 
+# Telegram refuses what the account does to other people: trying the next person only prolongs it.
+BLOCKS = (errors.PeerFloodError, errors.FrozenMethodInvalidError, errors.FrozenParticipantMissingError)
+WAITS = (errors.FloodWaitError, errors.FloodPremiumWaitError)  # "not before .seconds"; Telethon sleeps short ones
+LONG_WAIT = 300  # s; a job that waits longer than this says so and disconnects meanwhile
+RECONNECT = (60, 300, 900)  # s between attempts to connect again after a long wait
+PACE: ContextVar = ContextVar("pace", default=None)  # the account's limits.Pace, set by the engine for all it runs
+
+
+def _pace() -> limits.Pace:
+    """This job's Pace; an unlimited one, in memory, when no engine set it. Tasks and event handlers started by the
+    job inherit it, so call this before starting any."""
+    if PACE.get() is None:
+        PACE.set(limits.Pace())
+    return PACE.get()
+
+
+OPT_OUT: ContextVar = ContextVar("opt_out", default=None)  # the optout.OptOut, set by the engine like PACE
+
+
+def _opt_out() -> optout.OptOut:
+    if OPT_OUT.get() is None:
+        OPT_OUT.set(optout.OptOut())
+    return OPT_OUT.get()
+
+
+class Blocked(Exception):
+    """Telegram blocked the account (BLOCKS). Loops let it through instead of trying their next target."""
+
+
+def blocked(error: Exception, pace: limits.Pace | None = None) -> Blocked:
+    """Record the block (the account rests, and shows as limited) and explain it in terms a user can act on."""
+    pace = pace or _pace()
+    pace.blocked()
+    return Blocked(tr("Telegram, not Omnigram, refuses this account's messages and invites ({}). Wait at least until "
+                      "{}: trying earlier can prolong it. @SpamBot tells whether there is a formal limit and when it "
+                      "ends", type(error).__name__, limits.when(pace.rest_until(), pace.tz)))
+
+
+async def _act(action, on_wait=None):
+    """Await action(), a request that reaches other people. A block raises Blocked. A timed limit calls
+    on_wait(seconds), is waited out, and the action is tried once more; without on_wait it is raised."""
+    for last in (False, True):
+        try:
+            return await action()
+        except BLOCKS as e:
+            raise blocked(e) from e
+        except WAITS as e:
+            if on_wait is None:
+                raise
+            _pace().factor = 2  # slower for the rest of this job
+            on_wait(e.seconds)
+            await asyncio.sleep(e.seconds)  # also after the last try: the next target must wait too
+            if last:
+                raise
+
+
+def _says_wait(emit):
+    return lambda seconds: emit(tr("Telegram asks to wait {} s", seconds))
+
+
+def _refuse_resting(pace: limits.Pace):
+    """Starting again too early after a block fails at once, with the time from which it can."""
+    if (until := pace.rest_until()) > limits.clock():
+        raise ValueError(tr("Telegram blocked this account: nothing can be sent before {}.",
+                            limits.when(until, pace.tz)))
+
+
+async def _turn(client: TelegramClient, pace: limits.Pace, kind: str, emit):
+    """Wait until the account may act again: the pause after its last action, and its allowance. Looks at the
+    settings again every minute, and holds no connection while it waits long."""
+    told, connected = 0.0, client.is_connected()  # not connected: Telethon gave up on a dropped connection
+    while (at := pace.ready_at(kind)) > (now := limits.clock()):
+        if at - now > LONG_WAIT:
+            if abs(at - told) > LONG_WAIT:
+                told = at
+                emit(tr("waiting for the account's limits, continuing at {}", limits.when(at, pace.tz)))
+            if connected:
+                await client.disconnect()
+                connected = False
+        await asyncio.sleep(min(at - now, 60))
+    if not connected:
+        await _reconnect(client, emit)
+
+
+async def _reconnect(client: TelegramClient, emit):
+    """Connect for a job that should outlast a short outage."""
+    for delay in (*RECONNECT, None):  # a proxy that is down for a moment must not end a job of several days
+        try:
+            await _connect(client)
+            break
+        except OSError as e:  # ConnectionError and TimeoutError too
+            if delay is None:
+                raise
+            emit(tr("✗ no connection ({}: {}), trying again in {} s", type(e).__name__, e, delay))
+            await asyncio.sleep(delay)
+    await _authorized(client)
+
+
+async def allowance(session: Path, api_id: int, api_hash: str, proxy: str) -> dict:
+    """What the account has used lately (limits.Ledger's data), read where the account runs. Doesn't connect."""
+    return _pace().ledger.read()
+
+
 def peer_error(peer, error: Exception) -> str:
     """Describe a send failure in terms a user can act on.
 
@@ -87,15 +193,15 @@ def peer_error(peer, error: Exception) -> str:
     sends people to Telethon's docs, so name the three routes that actually work instead.
     """
     if isinstance(error, ValueError) and "Could not find the input entity" in str(error):
-        return (f"the account cannot reach {peer} — it has never seen that user. Use their @username, "
-                f"collect them from a chat (Audience → Parser), or resolve their number with the "
-                f"Number checker first")
+        return (tr("the account cannot reach {} — it has never seen that user. Use their @username, "
+                   "collect them from a chat (All tools → Parser), or resolve their number with the "
+                   "Number checker first", peer))
     return f"{type(error).__name__}: {error}"
 
 
 async def _authorized(client: TelegramClient):
     if not await client.is_user_authorized():
-        raise NotAuthorized("session is not logged in")
+        raise NotAuthorized(tr("session is not logged in"))
 
 
 async def check(session: Path, api_id: int, api_hash: str, proxy: str) -> dict:
@@ -127,21 +233,21 @@ async def login(session: Path, api_id: int, api_hash: str, proxy: str, phone: st
     await _connect(client)
     try:
         sent = await client.send_code_request(phone)
-        prompt = f"Login code sent to {phone} (Telegram app or SMS):"
+        prompt = tr("Login code sent to {} (Telegram app or SMS):", phone)
         while True:
             try:
                 await client.sign_in(phone, await answer(prompt), phone_code_hash=sent.phone_code_hash)
                 break
             except errors.PhoneCodeInvalidError:
-                prompt = "Wrong code, try again:"
+                prompt = tr("Wrong code, try again:")
             except errors.SessionPasswordNeededError:
-                prompt = "This account has a 2FA password:"
+                prompt = tr("This account has a 2FA password:")
                 while True:
                     try:
                         await client.sign_in(password=await answer(prompt, secret=True))
                         break
                     except errors.PasswordHashInvalidError:
-                        prompt = "Wrong password, try again:"
+                        prompt = tr("Wrong password, try again:")
                 break
         me = await client.get_me()
     finally:
@@ -163,7 +269,7 @@ async def set_password(session: Path, api_id: int, api_hash: str, proxy: str, cu
     async with _client(session, api_id, api_hash, proxy) as client:
         await _authorized(client)
         if not await client.edit_2fa(current_password=current or None, new_password=new or None, hint=hint):
-            raise ValueError("wrong current password, or nothing to change")
+            raise ValueError(tr("wrong current password, or nothing to change"))
     return await password_state(session, api_id, api_hash, proxy)
 
 
@@ -220,18 +326,48 @@ async def check_spam(session: Path, api_id: int, api_hash: str, proxy: str) -> d
     """Message @SpamBot and classify its reply. Returns spam='clean'|'limited'|'unknown' plus the raw reply."""
     async with _client(session, api_id, api_hash, proxy) as client:
         await _authorized(client)
-        await client.send_message("SpamBot", "/start")
-        reply = ""
-        for _ in range(SPAMBOT_TIMEOUT):
-            await asyncio.sleep(1)
-            messages = await client.get_messages("SpamBot", limit=1)
-            if messages and messages[0].out is False and messages[0].text:
-                reply = messages[0].text
-                break
+        return await _ask_spambot(client)
+
+
+async def _ask_spambot(client: TelegramClient) -> dict:
+    sent = await client.send_message("SpamBot", "/start")
+    reply = ""
+    for _ in range(SPAMBOT_TIMEOUT):
+        await asyncio.sleep(1)
+        messages = await client.get_messages("SpamBot", limit=5, min_id=sent.id)  # never an older check's answer
+        if reply := next((m.text for m in messages if not m.out and m.text), ""):
+            break
     if not reply:
-        return {"spam": "unknown", "spam_detail": "no reply from @SpamBot"}
-    good = "good news" in reply.lower() or "no limits" in reply.lower()
-    return {"spam": "clean" if good else "limited", "spam_detail": reply.splitlines()[0][:200]}
+        return {"spam": "unknown", "spam_detail": tr("no reply from @SpamBot")}
+    verdict = spam_verdict(reply)
+    if verdict == "clean":  # only a clean answer spares the next broadcast its check
+        _pace().ledger.note("checked")
+    return {"spam": verdict, "spam_detail": reply.splitlines()[0][:200]}
+
+
+async def _check_first(client: TelegramClient, pace: limits.Pace, emit):
+    """The check before a broadcast: raises when @SpamBot doesn't clear the account. No clear answer only stops an
+    account that was blocked since the last clean one."""
+    if not pace.must_check():
+        return
+    after_block = pace.unchecked_block()
+    result = await _ask_spambot(client)
+    pace.on_spam(result)
+    if result["spam"] == "limited":
+        raise ValueError(tr("not started: @SpamBot says this account is limited: {}", result["spam_detail"]))
+    if result["spam"] == "unknown" and after_block:
+        raise ValueError(tr("not started: this account was blocked and @SpamBot gave no clear answer: {} If it says the "
+                            "account is free, switch the check off on the Limits page", result["spam_detail"]))
+    emit(tr("@SpamBot: {}", result["spam_detail"]))
+
+
+def spam_verdict(reply: str) -> str:
+    """@SpamBot answers in the account's language. Only wording we know counts; the rest is 'unknown', never a guess.
+    shortcut: English only, add other languages here from real answers (tests/test_e2e.py prints the account's)."""
+    reply = reply.lower()
+    if "good news" in reply or "no limits" in reply:
+        return "clean"
+    return "limited" if "limited" in reply else "unknown"
 
 
 # ---- chats the account is in ----------------------------------------------------------------------
@@ -247,9 +383,15 @@ def _can(entity, right: str) -> bool:
     return bool(getattr(entity, "creator", False) or getattr(getattr(entity, "admin_rights", None), right, False))
 
 
+def _administered(entity) -> bool:
+    """A group or channel this account created or is an admin of."""
+    return (isinstance(entity, (types.Channel, types.Chat)) and not entity.left
+            and not getattr(entity, "deactivated", False) and bool(entity.creator or entity.admin_rights))
+
+
 def _label(dialog) -> str:
-    unread = f"  ·  {dialog.unread_count} unread" if dialog.unread_count else ""
-    return f"[{_kind(dialog.entity)}] {dialog.name or dialog.id}{unread}"
+    unread = tr("  ·  {} unread", dialog.unread_count) if dialog.unread_count else ""
+    return f"[{tr(_kind(dialog.entity))}] {dialog.name or dialog.id}{unread}"
 
 
 async def _pick(client: TelegramClient, ids) -> list:
@@ -258,10 +400,11 @@ async def _pick(client: TelegramClient, ids) -> list:
 
 
 async def dialogs(session: Path, api_id: int, api_hash: str, proxy: str, right: str = "") -> list[tuple[int, str]]:
-    """(id, label) for every chat, or only those where the account is creator/admin with `right`."""
+    """(id, label) for every chat, or only those where the account is creator/admin with `right` ("admin" = any)."""
     async with _client(session, api_id, api_hash, proxy) as client:
         await _authorized(client)
-        return [(d.id, _label(d)) async for d in client.iter_dialogs() if not right or _can(d.entity, right)]
+        return [(d.id, _label(d)) async for d in client.iter_dialogs()
+                if not right or (_administered(d.entity) if right == "admin" else _can(d.entity, right))]
 
 
 async def leave(session: Path, api_id: int, api_hash: str, proxy: str, ids: list[int]) -> int:
@@ -289,7 +432,7 @@ async def join_requests(session: Path, api_id: int, api_hash: str, proxy: str) -
             except errors.RPCError:
                 continue
             if pending := full.full_chat.requests_pending:
-                found.append((d.id, f"[{_kind(d.entity)}] {d.name}  ·  {pending} pending"))
+                found.append((d.id, tr("[{}] {}  ·  {} pending", tr(_kind(d.entity)), d.name, pending)))
         return found
 
 
@@ -326,7 +469,7 @@ async def schedule_post(session: Path, api_id: int, api_hash: str, proxy: str, c
         await _authorized(client)
         chosen = await _pick(client, [chat_id])
         if not chosen:
-            raise ValueError("chat not found")
+            raise ValueError(tr("chat not found"))
         await client.send_message(chosen[0].entity, text, schedule=when)
 
 
@@ -344,7 +487,8 @@ async def search_public(session: Path, api_id: int, api_hash: str, proxy: str, q
     async with _client(session, api_id, api_hash, proxy) as client:
         await _authorized(client)
         found = await client(functions.contacts.SearchRequest(q=query, limit=50))
-        return [f"[{_kind(c)}] {c.title}  ·  @{c.username or '—'}  ·  {c.participants_count or '?'} members"
+        return [tr("[{}] {}  ·  @{}  ·  {} members", tr(_kind(c)), c.title, c.username or '—',
+                   c.participants_count or '?')
                 for c in found.chats if isinstance(c, types.Channel)]
 
 
@@ -364,9 +508,10 @@ async def account_stats(session: Path, api_id: int, api_hash: str, proxy: str) -
             kinds[_kind(d.entity)] += 1
             unread += d.unread_count
         contacts = await client(functions.contacts.GetContactsRequest(hash=0))
-        return {"User id": me.id, "Premium": "yes" if me.premium else "no", "Private chats": kinds["user"],
-                "Bots": kinds["bot"], "Groups": kinds["group"], "Channels": kinds["channel"],
-                "Unread messages": unread, "Contacts": len(contacts.users), "Stars": await _stars(client)}
+        return {tr("User id"): me.id, tr("Premium"): tr("yes") if me.premium else tr("no"),
+                tr("Private chats"): kinds["user"],
+                tr("Bots"): kinds["bot"], tr("Groups"): kinds["group"], tr("Channels"): kinds["channel"],
+                tr("Unread messages"): unread, tr("Contacts"): len(contacts.users), tr("Stars"): await _stars(client)}
 
 
 async def stars_and_gifts(session: Path, api_id: int, api_hash: str, proxy: str) -> dict:
@@ -379,7 +524,7 @@ async def stars_and_gifts(session: Path, api_id: int, api_hash: str, proxy: str)
         for g in saved.gifts:
             gift = g.gift
             name = (f"{gift.title} #{gift.num}" if isinstance(gift, types.StarGiftUnique)
-                    else gift.title or f"gift {gift.id}")
+                    else gift.title or tr("gift {}", gift.id))
             worth = f"  ·  {gift.stars}★" if getattr(gift, "stars", None) else ""
             gifts.append(f"{g.date:%Y-%m-%d}  {name}{worth}")
         return {"stars": await _stars(client), "gifts": gifts}
@@ -410,6 +555,7 @@ async def listen(session: Path, api_id: int, api_hash: str, proxy: str, keywords
     first DM"). AI replies are the AI autopilot's job (run_autopilot), not the listener's.
     Deliberately bypasses _LIMIT: a listener holding a slot forever would starve checks.
     """
+    pace = _pace()
     client = TelegramClient(str(session), api_id, api_hash, proxy=parse_proxy(proxy))
     await _connect(client)
     try:
@@ -420,8 +566,9 @@ async def listen(session: Path, api_id: int, api_hash: str, proxy: str, keywords
             text = event.raw_text or ""
             if hit := first_hit(keywords, text):
                 chat = await event.get_chat()
-                emit(f"keyword '{hit}' in {getattr(chat, 'title', None) or 'private chat'}: {text[:120]}")
-            if (away or first_dm) and event.is_private and event.sender_id not in replied:
+                emit(tr("keyword '{}' in {}: {}", hit, getattr(chat, 'title', None) or tr('private chat'), text[:120]))
+            if (away or first_dm) and event.is_private and event.sender_id not in replied \
+                    and limits.clock() >= pace.rest_until():
                 sender = await event.get_sender()
                 if not getattr(sender, "bot", False) and event.sender_id != TELEGRAM_SERVICE:
                     replied.add(event.sender_id)
@@ -435,18 +582,21 @@ async def listen(session: Path, api_id: int, api_hash: str, proxy: str, keywords
                             answer = render(first_dm, context)
                         else:
                             answer = render(away, context)
-                        await event.reply(answer)
-                        emit(f"auto-replied to {context['name'] or event.sender_id}")
+                        await _act(lambda: event.reply(answer), _says_wait(emit))
+                        emit(tr("auto-replied to {}", context['name'] or event.sender_id))
+                    except Blocked as e:
+                        emit(f"✗ {e}")
                     except Exception as e:
-                        emit(f"✗ auto-reply to {context['name'] or event.sender_id}: {type(e).__name__}: {e}")
+                        emit(tr("✗ auto-reply to {}: {}: {}", context['name'] or event.sender_id,
+                                type(e).__name__, e))
             if event.is_group and (hit := first_hit(banned, text)):
                 chat = await event.get_chat()
                 if _can(chat, "delete_messages"):
                     await event.delete()
-                    emit(f"deleted a message with '{hit}' in {chat.title}")
+                    emit(tr("deleted a message with '{}' in {}", hit, chat.title))
 
         client.add_event_handler(on_message, events.NewMessage(incoming=True))
-        emit("listening")
+        emit(tr("listening"))
         await client.run_until_disconnected()
     finally:
         await client.disconnect()
@@ -476,30 +626,263 @@ async def status_bot(api_id: int, api_hash: str, token: str, owner: int, answer,
 # ---- mailing: broadcast, scheduling, auto-posting --------------------------------------------------
 
 async def send_many(session: Path, api_id: int, api_hash: str, proxy: str, steps, emit) -> dict:
-    """Send one message per broadcast.Step, honoring each step's delay. Cancellable from the GUI.
-
-    steps: list[broadcast.Step] — (recipient, rendered text, seconds to wait before that send).
-    emit(str) is called on this loop's thread for each result line. One bad recipient never ends
-    the run; it is counted and reported.
+    """Send a few messages (list[broadcast.Step]) at the account's Pace, for a caller that waits for the answer: a
+    funnel's "Send due now". One bad recipient never ends it; a block or a used-up allowance does.
+    Returns the "sent" and "failed" counts, "results" (per step tried: True, False, or None = opted out) and "until"
+    (when more can be sent, 0 = all done). A broadcast is run_broadcast.
     """
-    sent, failed = 0, 0
+    done: list[bool | None] = []
+    pace, until = _pace(), 0.0
+    _opt_out().people()  # a damaged list raises here, instead of counting as a failure of every person
     client = TelegramClient(str(session), api_id, api_hash, proxy=parse_proxy(proxy))
     await _connect(client)
     try:
         await _authorized(client)
         for step in steps:
-            await asyncio.sleep(step.delay)  # 0 for the first step
-            label = f"@{step.recipient.username}" if step.recipient.username else str(step.recipient.id)
+            if (at := pace.allowed_at("send")) > limits.clock():
+                until = at
+                emit(tr("waiting for the account's limits, continuing at {}", limits.when(until, pace.tz)))
+                break
+            await _turn(client, pace, "send", emit)
+            label = runs.label(step.recipient)
             try:
-                await client.send_message(step.recipient.username or step.recipient.id, step.text)
-                sent += 1
-                emit(f"sent to {label}")
+                sent = await _act(lambda: _send_unless_out(client, step.recipient.username or step.recipient.id,
+                                                           step.text), _says_wait(emit))
+                done.append(True if sent else None)
+                pace.tried("send", int(sent))
+                emit(tr("sent to {}", label) if sent else tr("skipped {}: {}", label, tr("opted out")))
+            except Blocked as e:
+                emit(f"✗ {e}")
+                until = pace.rest_until()
+                break
             except Exception as e:
-                failed += 1
-                emit(f"failed for {label}: {peer_error(label, e)}")
+                done.append(False)
+                pace.tried("send", 0)
+                emit(tr("failed for {}: {}", label, peer_error(label, e)))
     finally:
         await client.disconnect()
-    return {"sent": sent, "failed": failed}
+    return {"sent": done.count(True), "failed": done.count(False), "results": done, "until": until}
+
+
+async def run_broadcast(session: Path, api_id: int, api_hash: str, proxy: str, path, emit, watch) -> str:
+    """Send a saved run (runs.py) to everyone still waiting in it, at the account's Pace. Started again after a stop,
+    a block or a restart, it goes on where it was. Every result is in the run's file before the next person's turn;
+    watch(payload) also gets each. Returns the totals."""
+    run, pace = runs.load(Path(path)), _pace()
+    run.watch, run.hide = watch, urlsplit(proxy).hostname or ""
+
+    def say(text: str):
+        run.note(text)
+        emit(text)
+
+    client = TelegramClient(str(session), api_id, api_hash, proxy=parse_proxy(proxy))
+    try:
+        for i in run.interrupted():
+            run.mark(i, "unclear", tr("Omnigram closed while sending"))
+        run.set_state("running")
+        _refuse_resting(pace)
+        await _reconnect(client, say)
+        await _check_first(client, pace, say)
+        audience = _Audience(client, run, await asyncio.to_thread(runs.messaged, run))
+        for i in run.waiting():
+            if why := audience.refused(run.recipients[i].id, run.recipients[i].username):  # known without asking
+                run.mark(i, "skipped", why)
+                await asyncio.sleep(0)
+                continue
+            await _turn(client, pace, "send", say)
+            await _send_one(client, pace, run, i, audience, emit)
+        run.set_state("finished")
+    except asyncio.CancelledError:
+        run.set_state("stopped")
+        raise
+    except Exception as e:
+        until = pace.rest_until()
+        if until > limits.clock():
+            run.set_state("blocked", str(e), until)
+        else:
+            run.set_state("failed", f"{type(e).__name__}: {e}")
+        raise
+    finally:
+        await client.disconnect()
+    return run.summary()
+
+
+async def _send_one(client: TelegramClient, pace: limits.Pace, run: runs.Run, i: int, audience: "_Audience", emit):
+    """One person of a run. "sending" is on the disk before the request leaves; Telegram's refusal to act now takes it
+    back, and whatever else interrupts it leaves the person "unclear", never to be tried again."""
+    label = runs.label(run.recipients[i])
+
+    def on_wait(seconds: int):
+        if run.interrupted():
+            run.mark(i, "waiting")
+        run.waited(seconds)
+        _says_wait(emit)(seconds)
+
+    def failed(e: Exception):
+        run.mark(i, "failed", peer_error(label, e))
+        pace.tried("send", 0)
+        emit(tr("failed for {}: {}", label, peer_error(label, e)))
+
+    try:
+        user, why = await _act(lambda: audience.admit(i), on_wait)
+    except (Blocked, errors.UnauthorizedError):
+        raise
+    except Exception as e:  # not known whether they may be messaged: they aren't
+        return failed(e)
+    if why:
+        run.mark(i, "skipped", why)
+        pace.tried("send", 0)  # the look at them was a request too
+        return emit(tr("skipped {}: {}", label, why))
+    text = render(run.template, _context(user))
+
+    async def send():
+        run.mark(i, "sending", user_id=user.id)
+        await client.send_message(user, text)
+
+    try:
+        await _act(send, on_wait)
+    except asyncio.CancelledError:
+        if run.interrupted():
+            run.mark(i, "unclear", tr("stopped while sending"))
+        raise
+    except (Blocked, errors.UnauthorizedError):  # about the account, not this person
+        run.mark(i, "waiting")
+        raise
+    except OSError as e:  # the connection broke: Telegram may have the message
+        run.mark(i, "unclear", f"{type(e).__name__}: {e}")
+        pace.tried("send")
+        emit(tr("not clear whether {} got the message: {}", label, e))
+    except Exception as e:
+        return failed(e)
+    else:
+        run.mark(i, "sent")
+        pace.tried("send")
+        emit(tr("sent to {}", label))
+    audience.messaged |= {user.id}
+
+
+class _Audience:
+    """Who a broadcast may write to: people who have something to do with the account, and didn't opt out. Everyone is
+    looked at just before their turn, so an answer that came an hour ago counts."""
+
+    def __init__(self, client: TelegramClient, run: runs.Run, messaged: set):
+        self.client, self.run, self.messaged = client, run, messaged
+        self._own: tuple[list, set[int]] | None = None
+
+    def refused(self, user_id: int, username: str) -> str:
+        """Why not, as far as that is known without a request ('' = nothing against it)."""
+        if _opt_out().find(user_id, username):
+            _opted_out_as(user_id, username)
+            return tr("opted out")
+        if user_id in self.messaged or (username or "").lower() in self.messaged:
+            return tr("already messaged")
+        return ""
+
+    async def admit(self, i: int) -> tuple[types.User, str]:
+        """(the person, why they are skipped or '')"""
+        recipient = self.run.recipients[i]
+        user = await self.client.get_entity(recipient.username or recipient.id)
+        if not isinstance(user, types.User) or user.id == TELEGRAM_SERVICE:
+            return user, tr("not a person")
+        if user.bot:
+            return user, tr("bot")
+        if user.deleted:
+            return user, tr("deleted account")
+        if why := self.refused(user.id, user.username):
+            return user, why
+        if user.is_self:
+            return user, ""
+        latest = await _latest_from(self.client, user)
+        if _opted_out(user, latest):
+            return user, tr("opted out")
+        if latest is not None or user.mutual_contact or i in self.run.collected or await self._in_own_chat(user):
+            return user, ""
+        return user, tr("no prior contact")
+
+    async def _in_own_chat(self, user: types.User) -> bool:
+        """Is `user` in a group or channel this account administers? A chat that can't tell makes a "no" an error."""
+        if self._own is None:
+            channels, members = [], set()
+            async for d in self.client.iter_dialogs():
+                if not _administered(d.entity):
+                    continue
+                if isinstance(d.entity, types.Channel):
+                    channels.append(d.entity)
+                else:
+                    full = await self.client(functions.messages.GetFullChatRequest(d.entity.id))
+                    members |= {p.user_id for p in getattr(full.full_chat.participants, "participants", [])}
+            self._own = channels, members
+        channels, members = self._own
+        if user.id in members:
+            return True
+        unknown = None
+        for channel in channels:
+            try:
+                found = await self.client(functions.channels.GetParticipantRequest(channel, user))
+            except errors.UserNotParticipantError:
+                continue
+            except (*BLOCKS, *WAITS, errors.UnauthorizedError):
+                raise
+            except errors.RPCError as e:
+                unknown = e
+                continue
+            if not isinstance(found.participant, (types.ChannelParticipantLeft, types.ChannelParticipantBanned)):
+                return True
+        if unknown:
+            raise unknown
+        return False
+
+
+async def _latest_from(client: TelegramClient, user) -> str | None:
+    """The latest message `user` wrote in their private chat with the account ("" = one without text), None if they
+    never did. Not get_messages(from_user=…): in a private chat Telethon gives up when the newest message is ours.
+    shortcut: looks at the last 100 messages; an answer older than 100 of ours counts as none."""
+    for message in await client.get_messages(user, limit=100):
+        if not message.out and getattr(message, "action", None) is None:  # "… joined Telegram" isn't from them
+            return message.message or ""
+    return None
+
+
+def _opted_out(user, latest: str | None) -> bool:
+    """On the opt-out list, or asking to be: their latest message is just a stop word."""
+    username = getattr(user, "username", None) or ""
+    if not _opt_out().find(user.id, username) and not optout.is_stop(latest or ""):
+        return False
+    _opted_out_as(user.id, username)
+    return True
+
+
+def _opted_out_as(user_id: int, username: str):
+    """Put them on the list; for someone listed by username only, remember the id: a username can change."""
+    _opt_out().add(user_id, username or "")
+
+
+async def _send_unless_out(client: TelegramClient, who: int | str, text: str) -> bool:
+    """Send `who` a funnel's message, with their name filled in; False when they opted out."""
+    user = await client.get_entity(who)
+    if not getattr(user, "is_self", False) and _opted_out(user, await _latest_from(client, user)):
+        return False
+    await client.send_message(user, render(text, _context(user)))
+    return True
+
+
+def _context(user) -> dict:
+    """What a template can say about a Telethon User."""
+    return broadcast.recipients_from_users([user])[0].context
+
+
+async def wrote_first(session: Path, api_id: int, api_hash: str, proxy: str) -> dict:
+    """The people whose private chat with the account has a message from them, as parse_participants returns them."""
+    users = []
+    async with _client(session, api_id, api_hash, proxy) as client:
+        await _authorized(client)
+        async for d in client.iter_dialogs():
+            u = d.entity
+            if not isinstance(u, types.User) or u.bot or u.deleted or u.is_self or u.id == TELEGRAM_SERVICE:
+                continue
+            if await _latest_from(client, u) is not None:
+                users.append(_user_row(u))
+    return {"users": users, "total": len(users), "why": ""}
 
 
 async def schedule_series(session: Path, api_id: int, api_hash: str, proxy: str, chat_id: int, texts: list[str],
@@ -512,7 +895,7 @@ async def schedule_series(session: Path, api_id: int, api_hash: str, proxy: str,
         await _authorized(client)
         chosen = await _pick(client, [chat_id])
         if not chosen:
-            raise ValueError("chat not found")
+            raise ValueError(tr("chat not found"))
         for i, text in enumerate(texts):
             await client.send_message(chosen[0].entity, render(text), schedule=first + timedelta(hours=interval_hours * i))
     return len(texts)
@@ -524,7 +907,7 @@ async def post_now(session: Path, api_id: int, api_hash: str, proxy: str, chat_i
         await _authorized(client)
         chosen = await _pick(client, [chat_id])
         if not chosen:
-            raise ValueError("chat not found")
+            raise ValueError(tr("chat not found"))
         await client.send_message(chosen[0].entity, render(text))
     return text
 
@@ -539,8 +922,8 @@ async def react(session: Path, api_id: int, api_hash: str, proxy: str, chat_id: 
         await _authorized(client)
         peer = await client.get_input_entity(chat_id)
         for mid in message_ids:
-            await client(functions.messages.SendReactionRequest(peer=peer, msg_id=mid,
-                                                                reaction=[types.ReactionEmoji(emoticon=emoji)]))
+            await _act(lambda: client(functions.messages.SendReactionRequest(
+                peer=peer, msg_id=mid, reaction=[types.ReactionEmoji(emoticon=emoji)])))
             done += 1
     return done
 
@@ -557,11 +940,12 @@ async def comment_latest(session: Path, api_id: int, api_hash: str, proxy: str, 
         entity = await client.get_entity(chat_id)
         full = await client(functions.channels.GetFullChannelRequest(entity))
         if not full.full_chat.linked_chat_id:
-            raise ValueError("this channel has no discussion group to comment in")
+            raise ValueError(tr("this channel has no discussion group to comment in"))
         posts = [m async for m in client.iter_messages(entity, limit=limit) if m.message]
         n = 0
         for i, post in enumerate(reversed(posts)):
-            await client.send_message(full.full_chat.linked_chat_id, render(texts[i % len(texts)]), comment_to=post.id)
+            await _act(lambda: client.send_message(full.full_chat.linked_chat_id, render(texts[i % len(texts)]),
+                                                   comment_to=post.id))
             n += 1
         return n
 
@@ -578,46 +962,107 @@ async def watch_react(session: Path, api_id: int, api_hash: str, proxy: str, cha
     try:
         await _authorized(client)
         chats = [await client.get_input_entity(c) for c in chat_ids] if chat_ids else None
+        block = asyncio.get_running_loop().create_future()  # set by a handler, which can't end the job itself
+        _pace()
 
         async def on_new(event):
+            if block.done():
+                return
             chat = await event.get_chat()
-            name = getattr(chat, "title", None) or "chat"
+            name = getattr(chat, "title", None) or tr("chat")
             try:
                 if reaction:
-                    await event.message.react(reaction)
-                    emit(f"reacted {reaction} in {name}")
+                    await _act(lambda: event.message.react(reaction), _says_wait(emit))
+                    emit(tr("reacted {} in {}", reaction, name))
                 if comment_texts and getattr(chat, "broadcast", False):
                     full = await client(functions.channels.GetFullChannelRequest(chat))
                     if full.full_chat.linked_chat_id:
                         text = render(comment_texts[event.message.id % len(comment_texts)], {"channel": name})
-                        await client.send_message(full.full_chat.linked_chat_id, text, comment_to=event.message.id)
-                        emit(f"commented on {name} post {event.message.id}")
+                        await _act(lambda: client.send_message(full.full_chat.linked_chat_id, text,
+                                                               comment_to=event.message.id), _says_wait(emit))
+                        emit(tr("commented on {} post {}", name, event.message.id))
+            except Blocked as e:
+                if not block.done():
+                    block.set_result(e)
             except Exception as e:
                 emit(f"✗ {name}: {type(e).__name__}: {e}")
 
         client.add_event_handler(on_new, events.NewMessage(chats=chats))
-        emit("watching for new posts")
-        await client.run_until_disconnected()
+        emit(tr("watching for new posts"))
+        connection = asyncio.ensure_future(client.run_until_disconnected())
+        try:
+            await asyncio.wait({connection, block}, return_when=asyncio.FIRST_COMPLETED)
+            if block.done():
+                raise block.result()
+            await connection
+        finally:
+            connection.cancel()
     finally:
         await client.disconnect()
 
 
 # ---- audience: parser, number checker -------------------------------------------------------------
 
-async def parse_participants(session: Path, api_id: int, api_hash: str, proxy: str, chat_id: int,
-                             limit: int = 0, search: str = "") -> list[dict]:
-    """Fetch a chat's participants as plain dicts (omnigram.broadcast.Recipient fields + bot/deleted).
+READ_PAGE = 200  # members per request, Telegram's maximum
 
-    Reading a public chat's participants is a normal read; a chat with a hidden member list raises
-    Telegram's own error, which the dialog shows instead of working around it.
+
+def _user_row(u) -> dict:
+    """A Telethon User as plain data: omnigram.broadcast.Recipient's fields, bot and deleted."""
+    return {"id": u.id, "first_name": u.first_name or "", "last_name": u.last_name or "", "username": u.username or "",
+            "phone": u.phone or "", "bot": bool(getattr(u, "bot", False)), "deleted": bool(getattr(u, "deleted", False))}
+
+
+async def parse_participants(session: Path, api_id: int, api_hash: str, proxy: str, chat_id: int,
+                             limit: int = 0, search: str = "") -> dict:
+    """Fetch a chat's participants: {"users": _user_row dicts, "total": members in the chat (with `search`: found),
+    "why": why there are fewer than asked for, '' if there aren't}.
+
+    Reading a chat's participants is a normal read. A list Telegram doesn't show is reported, never worked around
+    (no collecting of people from messages, reactions or comments).
     """
+    pace = _pace()
+    left = pace.left("read")[0]
+    if not left:
+        raise ValueError(tr("the reading limit is used up: more members can be read from {}",
+                            limits.when(pace.allowed_at("read"), pace.tz)))
+    most = min(limit or left, left)
+    users: list[dict] = []
     async with _client(session, api_id, api_hash, proxy) as client:
         await _authorized(client)
-        users = await client.get_participants(chat_id, limit=limit or None, search=search)
-        return [{"id": u.id, "first_name": u.first_name or "", "last_name": u.last_name or "",
-                 "username": u.username or "", "phone": u.phone or "",
-                 "bot": bool(getattr(u, "bot", False)), "deleted": bool(getattr(u, "deleted", False))}
-                for u in users]
+        members = client.iter_participants(chat_id, limit=most, search=search)
+        try:
+            async for u in members:
+                users.append(_user_row(u))
+                if len(users) % READ_PAGE == 0:
+                    pace.tried("read", READ_PAGE)
+                    await asyncio.sleep(max(0.0, pace.pauses["read"] - limits.clock()))
+        except errors.ChatAdminRequiredError:
+            if getattr(await client.get_entity(chat_id), "broadcast", False):
+                raise ValueError(tr("only a channel's admins can see its subscribers")) from None
+            raise ValueError(tr("Telegram hides this chat's member list")) from None
+        finally:
+            if rest := len(users) % READ_PAGE:
+                pace.tried("read", rest)
+        total, why = members.total or len(users), ""
+        if len(users) >= most:
+            if most != limit and total > len(users):
+                why = tr("the reading limit was reached, more can be read from {}",
+                         limits.when(pace.allowed_at("read"), pace.tz))
+        elif not search:
+            total, why = await _why_incomplete(client, chat_id, len(users), total)
+    return {"users": users, "total": len(users) if search and not why else total, "why": why}
+
+
+async def _why_incomplete(client: TelegramClient, chat_id: int, read: int, total: int) -> tuple[int, str]:
+    """(members in the chat, why Telegram gave only `read` of them): a hidden list comes back short, not as an error."""
+    peer = await client.get_input_entity(chat_id)
+    hidden = not read
+    if isinstance(peer, types.InputPeerChannel):
+        full = (await client(functions.channels.GetFullChannelRequest(peer))).full_chat
+        total, hidden = full.participants_count or total, hidden or bool(full.participants_hidden)
+    if read >= total and read:
+        return total, ""
+    return total, (tr("Telegram hides this chat's member list") if hidden else tr("Telegram returned no more"))
 
 
 def _phone_contact(client_id: int, number: str) -> types.InputPhoneContact:
@@ -676,20 +1121,37 @@ async def check_numbers(session: Path, api_id: int, api_hash: str, proxy: str, n
 
 async def invite_users(session: Path, api_id: int, api_hash: str, proxy: str, chat_id: int, user_ids: list[int],
                        emit) -> dict:
-    """Invite users to a group/channel this account administers; one result line per user."""
+    """Invite users to a group/channel this account administers, at the account's Pace; one result line per user.
+    Its own client, not _client: waiting for the allowance must not hold one of _LIMIT's slots."""
     invited, failed = 0, 0
-    async with _client(session, api_id, api_hash, proxy) as client:
+    pace = _pace()
+    _refuse_resting(pace)
+    client = TelegramClient(str(session), api_id, api_hash, proxy=parse_proxy(proxy))
+    await _connect(client)
+    try:
         await _authorized(client)
         channel = await client.get_input_entity(chat_id)
+
+        async def invite(uid):
+            user = await client.get_input_entity(uid)
+            await client(functions.channels.InviteToChannelRequest(channel=channel, users=[user]))
+
         for uid in user_ids:
+            await _turn(client, pace, "invite", emit)
             try:
-                user = await client.get_input_entity(uid)
-                await client(functions.channels.InviteToChannelRequest(channel=channel, users=[user]))
+                await _act(lambda: invite(uid), _says_wait(emit))
                 invited += 1
-                emit(f"invited {uid}")
+                pace.tried("invite")
+                emit(tr("invited {}", uid))
+            except Blocked:
+                emit(tr("stopped: {} invited, {} not invited", invited, len(user_ids) - invited))
+                raise
             except Exception as e:
                 failed += 1
+                pace.tried("invite", 0)
                 emit(f"✗ {uid}: {type(e).__name__}: {e}")
+    finally:
+        await client.disconnect()
     return {"invited": invited, "failed": failed}
 
 
@@ -699,7 +1161,7 @@ async def join(session: Path, api_id: int, api_hash: str, proxy: str, link: str)
         await _authorized(client)
         link = (link or "").strip()
         if not link:
-            raise ValueError("empty link")
+            raise ValueError(tr("empty link"))
         try:
             if "joinchat/" in link or link.startswith("+"):
                 hash_ = link.split("joinchat/")[-1].lstrip("+").strip("/")
@@ -708,7 +1170,7 @@ async def join(session: Path, api_id: int, api_hash: str, proxy: str, link: str)
                 target = link.rstrip("/").split("/")[-1] if "t.me/" in link else link.lstrip("@")
                 result = await client(functions.channels.JoinChannelRequest(channel=target))
         except errors.UserAlreadyParticipantError:
-            return f"already a member of {link}"
+            return tr("already a member of {}", link)
         chat = result.chats[0]
         return getattr(chat, "title", "") or str(chat.id)
 
@@ -719,10 +1181,10 @@ async def boost(session: Path, api_id: int, api_hash: str, proxy: str, chat_id: 
         await _authorized(client)
         channel = await client.get_input_entity(chat_id)
         if not hasattr(functions, "premium"):
-            raise ValueError("this Telethon version does not expose the premium boost call")
+            raise ValueError(tr("this Telethon version does not expose the premium boost call"))
         result = await client(functions.premium.ApplyBoostRequest(peer=channel, slot=0))
         boosted = getattr(result, "chats", None) or []
-        return getattr(boosted[0], "title", "") if boosted else "boosted"
+        return getattr(boosted[0], "title", "") if boosted else tr("boosted")
 
 
 async def view_stories(session: Path, api_id: int, api_hash: str, proxy: str, peer_ids: list[int], emit) -> int:
@@ -736,11 +1198,14 @@ async def view_stories(session: Path, api_id: int, api_hash: str, proxy: str, pe
                 result = await client(functions.stories.GetPeerStoriesRequest(peer=peer))
                 ids = [s.id for s in result.stories.stories]
                 if ids:
-                    await client(functions.stories.IncrementStoryViewsRequest(peer=peer, id=ids))
+                    await _act(lambda: client(functions.stories.IncrementStoryViewsRequest(peer=peer, id=ids)),
+                               _says_wait(emit))
                     viewed += len(ids)
-                    emit(f"viewed {len(ids)} story(ies) of {pid}")
+                    emit(tr("viewed {} story(ies) of {}", len(ids), pid))
                 else:
-                    emit(f"no active stories for {pid}")
+                    emit(tr("no active stories for {}", pid))
+            except Blocked:
+                raise
             except Exception as e:
                 emit(f"✗ {pid}: {type(e).__name__}: {e}")
     return viewed
@@ -760,7 +1225,7 @@ async def forward(session: Path, api_id: int, api_hash: str, proxy: str, from_id
             chunk = ids[i:i + 100]
             await client.forward_messages(target, chunk, source)
             done += len(chunk)
-            emit(f"forwarded {done}/{len(ids)}")
+            emit(tr("forwarded {}/{}", done, len(ids)))
         return done
 
 
@@ -780,7 +1245,7 @@ async def clone_chat(session: Path, api_id: int, api_hash: str, proxy: str, sour
             await client.send_message(target, m)
             n += 1
             if n % 25 == 0:
-                emit(f"copied {n} message(s)")
+                emit(tr("copied {} message(s)", n))
         return title
 
 
@@ -798,38 +1263,38 @@ async def report(session: Path, api_id: int, api_hash: str, proxy: str, chat_id:
 
 async def _warmup_step(client: TelegramClient, kind: str, targets: list[str], emit):
     if kind == "pause":
-        emit("paused")
+        emit(tr("paused"))
         return
     if kind == "online":
         await client(functions.account.UpdateStatusRequest(offline=False))
-        emit("went online")
+        emit(tr("went online"))
         return
     if kind == "read":
         count = 0
         async for _ in client.iter_dialogs(limit=10):
             count += 1
-        emit(f"read {count} dialog(s)")
+        emit(tr("read {} dialog(s)", count))
         return
     if kind in ("view", "react"):
         if not targets:
-            emit(f"no channel picked to {kind}")
+            emit(tr("no channel picked to {}", tr(kind)))
             return
         chat = await client.get_input_entity(targets[0])
         messages = [m async for m in client.iter_messages(chat, limit=5)]
         if kind == "view":
-            emit(f"viewed {len(messages)} message(s) in {targets[0]}")
+            emit(tr("viewed {} message(s) in {}", len(messages), targets[0]))
             return
         if not messages:
-            emit("nothing to react to")
+            emit(tr("nothing to react to"))
             return
         await messages[0].react("👍")
-        emit(f"reacted in {targets[0]}")
+        emit(tr("reacted in {}", targets[0]))
         return
     if kind == "join":
         if not targets:
-            emit("no invite link picked to join")
+            emit(tr("no invite link picked to join"))
             return
-        emit(f"joined {await _join_with(client, targets[0])}")
+        emit(tr("joined {}", await _join_with(client, targets[0])))
 
 
 async def _join_with(client: TelegramClient, link: str) -> str:
@@ -873,13 +1338,15 @@ async def warmup_run(session: Path, api_id: int, api_hash: str, proxy: str, acti
                     await _warmup_step(client, action.kind, targets, emit)
             except NotAuthorized:
                 raise
-            except errors.FloodWaitError as e:  # Telethon only sleeps short waits itself; honour the long ones
-                emit(f"✗ {action.kind}: flood wait, pausing {e.seconds} s")
+            except BLOCKS as e:
+                raise blocked(e) from e
+            except WAITS as e:  # Telethon only sleeps short waits itself; honour the long ones
+                emit(tr("✗ {}: flood wait, pausing {} s", tr(action.kind), e.seconds))
                 await asyncio.sleep(e.seconds)
             except Exception as e:
-                emit(f"✗ {action.kind}: {type(e).__name__}: {e}")
+                emit(f"✗ {tr(action.kind)}: {type(e).__name__}: {e}")
         progress(i + 1)
-    return f"skipped {missed} missed action(s)" if missed else ""
+    return tr("skipped {} missed action(s)", missed) if missed else ""
 
 
 async def dialogues(session: Path, api_id: int, api_hash: str, proxy: str, partner: dict, opening: str, reply: str,
@@ -901,10 +1368,10 @@ async def dialogues(session: Path, api_id: int, api_hash: str, proxy: str, partn
         me_a = await a.get_me()
         for i in range(rounds):
             await a.send_message(me_b.id, render(opening, {"round": i + 1}))
-            emit(f"round {i + 1}: sent")
+            emit(tr("round {}: sent", i + 1))
             await asyncio.sleep(pause)
             await b.send_message(me_a.id, render(reply, {"round": i + 1}))
-            emit(f"round {i + 1}: replied")
+            emit(tr("round {}: replied", i + 1))
             if i + 1 < rounds:
                 await asyncio.sleep(pause)
     finally:
@@ -922,12 +1389,12 @@ async def online_keeper(session: Path, api_id: int, api_hash: str, proxy: str, m
         deadline = loop.time() + minutes * 60
         while True:
             await client(functions.account.UpdateStatusRequest(offline=False))
-            emit("online")
+            emit(tr("online"))
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
             await asyncio.sleep(min(60, remaining))
-        emit(f"kept online for {minutes} min")
+        emit(tr("kept online for {} min", minutes))
     finally:
         await client.disconnect()
 
@@ -943,7 +1410,8 @@ async def funnel_watch(session: Path, api_id: int, api_hash: str, proxy: str, pa
     """
     from omnigram import funnel as F  # local import: funnel imports only templates, keeps the graph simple
 
-    state = Path(path)
+    state, pace = Path(path), _pace()
+    _opt_out().people()  # a damaged list ends the job here, instead of counting as a failure of every subscriber
     client = TelegramClient(str(session), api_id, api_hash, proxy=parse_proxy(proxy))
     await _connect(client)
     try:
@@ -962,31 +1430,49 @@ async def funnel_watch(session: Path, api_id: int, api_hash: str, proxy: str, pa
             funnel_, entries = current()
             if F.enroll(entries, funnel_, event.sender_id, datetime.now()):
                 F.save(state, funnel_, entries)
-                emit(f"enrolled {getattr(sender, 'first_name', None) or event.sender_id} in '{funnel_.name}'")
+                emit(tr("enrolled {} in '{}'", getattr(sender, 'first_name', None) or event.sender_id, funnel_.name))
+
+        def settle(key, change):
+            """Apply change(entry, funnel, now) to the file as it is now: people may have enrolled during a send."""
+            funnel_, entries = current()
+            if key in entries:
+                change(entries[key], funnel_, datetime.now())
+                F.save(state, funnel_, entries)
 
         async def ticker():
+            told = 0.0
             while True:
                 await asyncio.sleep(every)
                 funnel_, entries = current()
                 if not funnel_.steps:
                     continue
-                now = datetime.now()
-                changed = False
-                for key in F.due_entries(entries, funnel_, now):
+                for key in F.due_entries(entries, funnel_, datetime.now()):
+                    if (at := pace.allowed_at("send")) > limits.clock():  # stay connected: people keep enrolling
+                        if at - told > LONG_WAIT:
+                            told = at
+                            emit(tr("waiting for the account's limits, continuing at {}", limits.when(at, pace.tz)))
+                        break
+                    await asyncio.sleep(max(0.0, pace.ready_at("send") - limits.clock()))
                     entry = entries[key]
                     text = F.render_step(funnel_, entry["step"], entry.get("context") or {})
                     try:
-                        await client.send_message(key, text)
-                        emit(f"sent step {entry['step'] + 1} to {key}")
-                        F.advance(entry, funnel_, now)
+                        sent = await _act(lambda: _send_unless_out(client, key, text), _says_wait(emit))
+                    except Blocked as e:  # keep enrolling, send nothing until the account has rested
+                        told = pace.rest_until()
+                        emit(f"✗ {e}")
+                        break
                     except Exception as e:  # noqa: BLE001 - one bad recipient must not stop the funnel
-                        emit(f"✗ step {entry['step'] + 1} for {key}: {type(e).__name__}: {e}")
-                    changed = True
-                if changed:
-                    F.save(state, funnel_, entries)
+                        emit(tr("✗ step {} for {}: {}: {}", entry['step'] + 1, key, type(e).__name__, e))
+                        pace.tried("send", 0)
+                        settle(key, F.fail)
+                    else:
+                        emit(tr("sent step {} to {}", entry['step'] + 1, key) if sent else
+                             tr("skipped {}: {}", key, tr("opted out")))
+                        pace.tried("send", int(sent))
+                        settle(key, F.advance if sent else F.leave)
 
         client.add_event_handler(on_message, events.NewMessage(incoming=True))
-        emit(f"watching '{state.stem}': first DMs enroll, due steps go out every {every}s")
+        emit(tr("watching '{}': first DMs enroll, due steps go out every {}s", state.stem, every))
         ticker_task = asyncio.create_task(ticker())
         try:
             await client.run_until_disconnected()
@@ -1044,7 +1530,7 @@ def _to_msg(message) -> chat.Msg:
     forwarded = ""
     if message.fwd_from:
         source = _person(getattr(message.forward, "sender", None) or getattr(message.forward, "chat", None))
-        forwarded = f"Forwarded from {source or message.fwd_from.from_name or 'a hidden user'}"
+        forwarded = tr("Forwarded from {}", source or message.fwd_from.from_name or tr('a hidden user'))
     return chat.Msg(
         id=message.id, chat_id=message.chat_id, out=bool(message.out), date=message.date,
         text=message.message or "", sender="" if message.out else _person(message.sender),
@@ -1147,7 +1633,7 @@ class ChatClient:
             last = _to_msg(d.message) if d.message else None
             kind = _kind(d.entity)
             can_send = kind != "channel" or _can(d.entity, "post_messages")
-            title = "Saved Messages" if d.id == self.self_id else (d.name or str(d.id))
+            title = tr("Saved Messages") if d.id == self.self_id else (d.name or str(d.id))
             admin = bool(getattr(d.entity, "creator", False) or getattr(d.entity, "admin_rights", None))
             out.append(chat.Chat(d.id, title, kind, d.unread_count, chat.preview(last) if last else "",
                                  d.date, can_send, admin))
@@ -1161,7 +1647,7 @@ class ChatClient:
         titles = {}
         for d in await self.client.get_dialogs(limit=limit):
             self._peers[d.id] = d.input_entity
-            titles[d.id] = "Saved Messages" if d.id == self.self_id else (d.name or str(d.id))
+            titles[d.id] = tr("Saved Messages") if d.id == self.self_id else (d.name or str(d.id))
         return titles
 
     async def history(self, chat_id: int, before_id: int = 0, limit: int = 50) -> list[chat.Msg]:
@@ -1234,7 +1720,7 @@ class ChatClient:
         """Save a message's media into `folder`; returns the saved file's path."""
         message = self._messages.get((chat_id, msg_id))
         if message is None:
-            raise ValueError("that message is no longer loaded; reopen the chat")
+            raise ValueError(tr("that message is no longer loaded; reopen the chat"))
         folder.mkdir(parents=True, exist_ok=True)
         label = _media(message)[1] or "file"
 
@@ -1243,7 +1729,7 @@ class ChatClient:
 
         path = await self.client.download_media(message, file=str(folder), progress_callback=progress)
         if not path:
-            raise ValueError("this message has nothing to download")
+            raise ValueError(tr("this message has nothing to download"))
         return str(path)
 
 
@@ -1277,7 +1763,8 @@ class Responder:
         self.last_own: dict[int, float] = {}  # groups: when the account last wrote there (epoch s)
         self.busy: set[int] = set()  # chats being answered right now
         self.again: set[int] = set()  # chats that got another message meanwhile
-        self.waiting: set[int] = set()  # chats skipped for active hours
+        self.waiting: set[int] = set()  # chats skipped for active hours or while resting
+        self.pace = PACE.get() or limits.Pace()  # no replies while the account rests after a block
         self.sent_by_ai: set[int] = set()
         self.titles: dict[int, str] = {}
         self.tasks: set[asyncio.Task] = set()
@@ -1316,7 +1803,7 @@ class Responder:
             self.last_own[msg.chat_id] = msg.date.timestamp()
             if msg.id not in self.sent_by_ai:
                 self.took_over(msg.chat_id)
-                self.emit(f"you wrote in {self.titles.get(msg.chat_id, msg.chat_id)} — Auto paused there")
+                self.emit(tr("you wrote in {} — Auto paused there", self.titles.get(msg.chat_id, msg.chat_id)))
                 self.publish("ai", {"chat_id": msg.chat_id, "outcome": None})
             return
         if msg.sender_id and msg.sender_id in self.managed():
@@ -1330,6 +1817,10 @@ class Responder:
         self.poke(msg.chat_id)
 
     async def handle(self, chat_id: int):
+        if limits.clock() < self.pace.rest_until():
+            if chat_id > 0:  # a group mention is answered now or never
+                self.waiting.add(chat_id)
+            return
         if chat_id in self.busy:
             self.again.add(chat_id)
             return
@@ -1355,16 +1846,22 @@ class Responder:
                     self.last_own[chat_id] = sent_at
                 ai.ProfileStore.update(self.store_path, lambda s: s.set_state(
                     chat_id, autopilot.apply(s.state(chat_id), outcome, sent_at)))
-                if group and outcome.action == "skipped" and outcome.reason.startswith(("group limit", "too soon")):
-                    self.emit(f"{title}: mentioned, but {outcome.reason}")
-                (self.waiting.add if "active hours" in outcome.reason else self.waiting.discard)(chat_id)
+                if group and outcome.action == "skipped" and outcome.reason in (
+                        tr(autopilot.GROUP_LIMIT, profile.group_max_per_hour),
+                        tr(autopilot.TOO_SOON, profile.group_cooldown)):
+                    self.emit(tr("{}: mentioned, but {}", title, outcome.reason))
+                (self.waiting.add if outcome.reason == tr(autopilot.WAITS) else self.waiting.discard)(chat_id)
                 if outcome.action == "sent":
-                    self.emit(f"replied in {title}: {' / '.join(outcome.parts)[:120]}")
+                    self.emit(tr("replied in {}: {}", title, ' / '.join(outcome.parts)[:120]))
                 elif outcome.action == "handoff":
                     self.emit(f"⚑ {title}: {outcome.reason}")
                 self.publish("ai", {"chat_id": chat_id, "outcome": outcome})
                 if outcome.action != "superseded" and chat_id not in self.again:
                     return
+        except BLOCKS as e:
+            if chat_id > 0:
+                self.waiting.add(chat_id)
+            self.emit(f"✗ {blocked(e, self.pace)}")
         except Exception as e:  # one chat's failure must not stop the others
             self.emit(f"✗ {self.titles.get(chat_id, chat_id)}: {type(e).__name__}: {e}")
         finally:
@@ -1492,5 +1989,5 @@ async def run_autopilot(session: Path, api_id: int, api_hash: str, proxy: str, s
     window shares the same connection, so both run at once."""
     link = Link.get(session, api_id, api_hash, proxy)
     link.use_responder(store_path, config, tz, emit, managed, owner_name)
-    emit(f"autopilot on: {len(ai.ProfileStore.load(store_path).auto_chats())} chat(s) in Auto")
+    emit(tr("autopilot on: {} chat(s) in Auto", len(ai.ProfileStore.load(store_path).auto_chats())))
     await link.hold()

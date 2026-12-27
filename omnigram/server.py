@@ -27,13 +27,14 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from omnigram import __version__, ai, backup, telegram, wire
+from omnigram import __version__, ai, backup, i18n, runs, telegram, wire
 from omnigram.engine import Call, Engine, apply_result
+from omnigram.i18n import tr
 from omnigram.settings import SERVER_KEYS, Settings, write_private
 from omnigram.store import Account
 
-API = 1  # bumped when a route changes incompatibly; the desktop compares it
-PUSHABLE = frozenset(SERVER_KEYS) | {"managed_ids", "desktop_tz"}
+API = 2  # bumped when a route changes incompatibly; the desktop compares it
+PUSHABLE = frozenset(SERVER_KEYS) | {"managed_ids", "desktop_tz", "language"}
 CHAT_METHODS = frozenset({"dialogs", "history", "send_text", "edit", "delete", "mark_read", "thumbnail", "poke"})
 META_FIELDS = ("name", "username", "phone", "proxy", "folder", "roles", "api_id", "api_hash", "status", "spam",
                "user_id")
@@ -89,6 +90,9 @@ class Server:
         r.add_post("/call", self.call)
         r.add_post("/jobs", self.start_job)
         r.add_delete("/jobs/{key:.+}", self.stop_job)
+        r.add_get("/runs", self.list_runs)
+        r.add_get("/runs/{id}", self.get_run)
+        r.add_delete("/runs/{id}", self.delete_run)
         r.add_post("/bot", self.bot)
         r.add_post("/check", self.check)
         r.add_get("/ai/{session}", self.get_profile)
@@ -176,7 +180,7 @@ class Server:
         await ws.prepare(request)
         self.clients.add(ws)
         await ws.send_str(json.dumps({"kind": "snapshot", "version": __version__, "api": API,
-                                      "jobs": self.engine.job_list(),
+                                      "jobs": self.engine.job_list(), "optout": self.engine.opt_out.people(),
                                       "accounts": wire.encode(self.served(), self.engine.root)}, ensure_ascii=False))
         try:
             async for message in ws:
@@ -223,7 +227,7 @@ class Server:
     def chat(self, session: str) -> telegram.ChatHandle:
         chat = self.chats.get(session)
         if chat is None or chat.handle.link is None:
-            raise ValueError("that account's chat window isn't connected")
+            raise ValueError(tr("that account's chat window isn't connected"))
         return chat.handle
 
     async def chat_call(self, request):
@@ -284,8 +288,12 @@ class Server:
                                   "accounts": len(self.served())})
 
     async def push_settings(self, request):
-        values = (await self.body(request)).get("values", {})
+        body = await self.body(request)
+        values = body.get("values", {})
+        if "optout" in body:
+            self.engine.opt_out.replace(body["optout"])
         self.engine.settings.update({k: v for k, v in values.items() if k in PUSHABLE})
+        i18n.use(str(self.engine.settings.get("language", i18n.language)))
         return web.json_response({"ok": True})
 
     async def list_accounts(self, request):
@@ -310,7 +318,7 @@ class Server:
             raise ValueError("account and path disagree")
         existing = self.engine.account(session)
         if existing and existing.placement == "local":
-            raise ValueError(f"{session} is already on this server")
+            raise ValueError(tr("{} is already on this server", session))
         self.engine.check_proxy(incoming)
         if existing:
             self.engine._own.remove(existing)
@@ -322,12 +330,12 @@ class Server:
             result = await Call(self.engine, incoming, "check").coroutine()
             apply_result(incoming, "check", result)
             if incoming.status != "active":
-                raise ValueError("the session isn't logged in")
+                raise ValueError(tr("the session isn't logged in"))
         except Exception as e:
             self.engine._own.remove(incoming)
             self.engine.remove_files(session)
             self.engine.save()
-            raise ValueError(f"the server couldn't open this session: {e}") from e
+            raise ValueError(tr("the server couldn't open this session: {}", e)) from e
         self.engine.save()
         self.engine.resume()
         self.engine.publish("account", {"account": incoming})
@@ -385,11 +393,42 @@ class Server:
 
     async def start_job(self, request):
         body = await self.body(request)
+        self.engine.receive_files(self.account(body["session"]).session, decode_files(body.get("files", {})))  # a run's
         self.engine.start(body["key"], self.call_from(body), body["verb"])
         return web.json_response({"ok": True})
 
     async def stop_job(self, request):
         return web.json_response({"ok": self.engine.stop(request.match_info["key"])})
+
+    # ---- broadcast runs --------------------------------------------------------------------------------------
+
+    async def list_runs(self, request):
+        """Only what a list shows: with many accounts, the recipients of every run are too much to send."""
+        running, here = self.engine.active_runs(), {a.session for a in self.served()}
+        found, broken = await asyncio.to_thread(runs.load_all, self.engine.root, running)
+        return self.reply(runs=[run.row() for run in found if run.session in here], running=sorted(running),
+                          broken=broken, ok=True)
+
+    def run_path(self, request) -> Path:
+        run_id = request.match_info["id"]
+        self.account(runs.session_of(run_id))  # the name of a run of an account here, so not a path elsewhere
+        path = self.engine.root / "runs" / f"{run_id}.json"
+        if not path.exists():
+            raise ValueError(tr("this broadcast is no longer on the server"))
+        return path
+
+    async def get_run(self, request):
+        path = self.run_path(request)
+        head, events = await asyncio.to_thread(runs.read, path)
+        return self.reply(head=head, events=events.decode("utf-8", "replace"),
+                          running=path.stem in self.engine.active_runs(), ok=True)
+
+    async def delete_run(self, request):
+        path = self.run_path(request)
+        if path.stem in self.engine.active_runs():
+            raise ValueError(tr("this broadcast is running; stop it first"))
+        runs.delete(path)
+        return web.json_response({"ok": True})
 
     async def bot(self, request):
         if (await self.body(request)).get("on"):
@@ -497,7 +536,9 @@ def serve(data: Path, socket_path: Path | None = None, port: int | None = None, 
     if os.name == "posix":
         data.chmod(0o700)
     telegram.start()
-    engine = Engine(data, Settings(data / "settings.json"), require_proxy=True,
+    settings = Settings(data / "settings.json")
+    i18n.use(str(settings.get("language", "en")))
+    engine = Engine(data, settings, require_proxy=True,
                     on_main=lambda fn: telegram.LOOP.call_soon_threadsafe(fn))
     if log:
         engine.subscribe(lambda kind, payload: log(payload["line"]) if kind == "log" else None)

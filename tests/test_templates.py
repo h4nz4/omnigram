@@ -25,6 +25,10 @@ def test_render_leaves_unknown_variables_intact():
     assert render("Hi {firstname}", {"first_name": "Anna"}) == "Hi {firstname}"
 
 
+def test_a_name_the_person_does_not_have_is_left_out():
+    assert render("Hi {first_name}{last_name}!", {"first_name": "Ann", "last_name": ""}) == "Hi Ann!"
+
+
 def test_render_rand_picks_one_alternative():
     """{rand: a | b | c} returns exactly one of the alternatives (whitespace trimmed)."""
     for _ in range(20):

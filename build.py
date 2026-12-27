@@ -19,6 +19,10 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
+from PySide6.QtCore import QLibraryInfo
+
+from omnigram.i18n import LANGUAGES
+
 ROOT = Path(__file__).resolve().parent
 VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
 BUILD, DIST = ROOT / "build", ROOT / "dist"
@@ -37,13 +41,18 @@ def server_wheel() -> Path:
 
 def nuitka(*extra: str):
     wheel = server_wheel()
+    # Qt's own texts (OK, Cancel…) for our languages only: all of Qt's translations would add megabytes
+    qt = Path(QLibraryInfo.path(QLibraryInfo.TranslationsPath))
+    qt_texts = [f"--include-data-files={qt / name}=omnigram/locale/{name}"
+                for name in (f"qtbase_{code}.qm" for code in LANGUAGES if code != "en")]
     subprocess.run([
         sys.executable, "-m", "nuitka", "main.py",
         "--enable-plugin=pyside6", "--include-qt-plugins=platforminputcontexts", "--noinclude-qt-translations",
         "--include-package=phonenumbers",  # loads its per-region data modules by name at runtime
         "--include-package-data=tzdata",  # zoneinfo's timezone database on Windows (warm-up active hours)
         "--include-distribution-metadata=omnigram",  # omnigram.__version__ reads it
-        "--include-package-data=omnigram",  # the bundled Lucide icons (omnigram/icons/*.svg + LICENSE)
+        "--include-package-data=omnigram",  # Lucide icons (omnigram/icons/*.svg + LICENSE), omnigram/locale/*.json
+        *qt_texts,
         f"--include-data-files={wheel}=server/{wheel.name}",  # what Server → Install puts on the server
         "--include-module=omnigram.server",  # imported by name for `serve`, and by remote.py
         f"--output-dir={BUILD}", "--output-filename=Omnigram", "--assume-yes-for-downloads", *extra,

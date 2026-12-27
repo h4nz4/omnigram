@@ -25,9 +25,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from omnigram import telegram
+from omnigram import limits, telegram, theme
 from omnigram.broadcast import Recipient, parse_targets
-from omnigram.parser import parse_filter
+from omnigram.i18n import tr
+from omnigram.limits_page import load_pace
+from omnigram.parser import parse_filter, read_summary
 from omnigram.store import Account
 
 
@@ -91,20 +93,20 @@ def resolve_usernames(window, account: Account, chat_id: int, usernames: list[st
 
     def land(name, future):
         try:
-            user_id = pick_by_username(future.result(), name)
+            user_id = pick_by_username(future.result()["users"], name)
         except Exception as e:
             log(f"@{name}: {type(e).__name__}: {e}")
         else:
             if user_id:
                 on_result(user_id)
             else:
-                log(f"@{name} is not in this chat")
+                log(tr("@{} is not in this chat", name))
         step()
 
     step()
 
 
-class JoinDialog(QDialog):
+class JoinDialog(theme.Dialog):
     """Join many accounts to channels/groups by link, one account+link pair at a time.
 
     Sequential by design: each pair gets its own short connection through window.run, so one account
@@ -114,21 +116,21 @@ class JoinDialog(QDialog):
     def __init__(self, window, accounts: list[Account]):
         super().__init__(window)
         self.window = window
-        self.setWindowTitle("Subscription / mass joining")
+        self.setWindowTitle(tr("Subscription / mass joining"))
         self.setMinimumSize(480, 400)
-        self.links = QPlainTextEdit(placeholderText="@name, t.me/… or https://t.me/+hash, one per line")
+        self.links = QPlainTextEdit(placeholderText=tr("@name, t.me/… or https://t.me/+hash, one per line"))
         self.progress = QLabel("0/0")
-        self.run_button = QPushButton("Run", objectName="primary")
+        self.run_button = QPushButton(tr("Run"), objectName="primary")
         self.run_button.clicked.connect(self.on_run)
-        self.stop = QPushButton("Stop", enabled=False)
+        self.stop = QPushButton(tr("Stop"), enabled=False)
         self.stop.clicked.connect(self.on_stop)
         allowed = window.allow_connect(accounts)
         if allowed is None:
-            self.allowed, note = [], "Cancelled — nothing will be joined."
+            self.allowed, note = [], tr("Cancelled — nothing will be joined.")
         else:
             skipped = len(accounts) - len(allowed)
             self.allowed = allowed
-            note = f"{skipped} proxy-less account(s) skipped." if skipped else ""
+            note = tr("{} proxy-less account(s) skipped.", skipped) if skipped else ""
         row = QHBoxLayout()
         row.addWidget(self.progress)
         row.addWidget(self.run_button)
@@ -136,7 +138,7 @@ class JoinDialog(QDialog):
         row.addStretch()
         layout = QVBoxLayout(self)
         layout.addWidget(self.links)
-        layout.addWidget(QLabel("Joining is done by the selected accounts; Telegram's own limits apply.",
+        layout.addWidget(QLabel(tr("Joining is done by the selected accounts; Telegram's own limits apply."),
                                 objectName="muted"))
         layout.addWidget(QLabel(note, objectName="muted"))
         layout.addLayout(row)
@@ -148,7 +150,7 @@ class JoinDialog(QDialog):
     def on_run(self):
         links = parse_links(self.links.toPlainText())
         if not links:
-            QMessageBox.information(self, "Mass joining", "Add at least one link first.")
+            QMessageBox.information(self, tr("Mass joining"), tr("Add at least one link first."))
             return
         self.queue = [(account, link) for link in links for account in self.allowed]
         self.total, self.done, self.running = len(self.queue), 0, True
@@ -170,7 +172,7 @@ class JoinDialog(QDialog):
     def on_joined(self, account, link, future):
         name = account.name or account.session
         try:
-            self.window.log(f"✓ [{name}] joined {future.result()}")
+            self.window.log(tr("✓ [{}] joined {}", name, future.result()))
         except Exception as e:
             self.window.log(f"✗ [{name}] {link}: {type(e).__name__}: {e}")
         self.done += 1
@@ -187,10 +189,10 @@ class JoinDialog(QDialog):
         self.run_button.setEnabled(bool(self.allowed))
         self.stop.setEnabled(False)
         self.links.setEnabled(True)
-        self.window.log(f"◉ mass joining {what} ({self.done}/{self.total})")
+        self.window.log(tr("◉ mass joining {} ({}/{})", tr(what), self.done, self.total))
 
 
-class InviterDialog(QDialog):
+class InviterDialog(theme.Dialog):
     """Invite @usernames / numeric ids to a group or channel this account administers."""
 
     def __init__(self, window, account: Account):
@@ -202,27 +204,36 @@ class InviterDialog(QDialog):
         self.chat_id: int | None = None
         self.ids: list[int] = []
         self.resolving = False
-        self.setWindowTitle(f"Inviter — {self.name}")
+        self.setWindowTitle(tr("Inviter — {}", self.name))
         self.setMinimumWidth(480)
         self.chat = QComboBox()
-        self.chat.addItem("Loading…")
-        self.users = QPlainTextEdit(placeholderText="@usernames or numeric ids, one per line")
+        self.chat.addItem(tr("Loading…"))
+        self.users = QPlainTextEdit(placeholderText=tr("@usernames or numeric ids, one per line"))
         self.users.setFixedHeight(120)
-        collect = QPushButton("Collect from chat…")
+        collect = QPushButton(tr("Collect from chat…"))
         collect.clicked.connect(self.on_collect)
-        self.run_button = QPushButton("Run", objectName="primary")
+        self.run_button = QPushButton(tr("Run"), objectName="primary")
         self.run_button.clicked.connect(self.on_run)
-        self.stop = QPushButton("Stop")
+        self.stop = QPushButton(tr("Stop"))
         self.stop.clicked.connect(self.on_stop)
         row = QHBoxLayout()
         row.addWidget(self.run_button)
         row.addWidget(self.stop)
         row.addStretch()
         form = QFormLayout()
-        form.addRow("Chat", self.chat)
-        form.addRow("Users", self.users)
+        form.addRow(tr("Chat"), self.chat)
+        form.addRow(tr("Users"), self.users)
         form.addRow(collect)
-        form.addRow(QLabel("Inviting is done by this account; Telegram's own limits apply.", objectName="muted"))
+        self.pace: limits.Pace | None = None  # what the account has used, once loaded
+        self.was_running = False
+        self.estimate = QLabel(objectName="muted", wordWrap=True)
+        self.estimate.setMinimumHeight(3 * self.fontMetrics().lineSpacing())  # its text arrives after the layout
+        form.addRow(tr("Limits"), self.estimate)
+        form.addRow(QLabel(tr("Inviting is done by this account. The pace is set on the Limits page."),
+                           objectName="muted"))
+        self._estimate_soon = QTimer(self, singleShot=True, interval=200)  # coalesce keystrokes
+        self._estimate_soon.timeout.connect(self.refresh_estimate)
+        self.users.textChanged.connect(self._estimate_soon.start)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addLayout(row)
@@ -231,31 +242,46 @@ class InviterDialog(QDialog):
         self.timer.timeout.connect(self.refresh)
         self.timer.start(500)
         self.refresh()
+        self.load_pace()
+
+    def load_pace(self):
+        load_pace(self.window, self.account, self.on_pace)
+
+    def on_pace(self, pace: limits.Pace):
+        self.pace = pace
+        self.refresh_estimate()
+
+    def refresh_estimate(self):
+        if self.pace:
+            self.estimate.setText(self.pace.summary("invite", len(parse_targets(self.users.toPlainText()))))
 
     def on_loaded(self, future):
         self.chat.clear()
         try:
             self.chats = future.result()
         except Exception as e:
-            self.chat.addItem(f"Could not load chats: {e}")
+            self.chat.addItem(tr("Could not load chats: {}", e))
             return
         for chat_id, label in self.chats:
             self.chat.addItem(label, chat_id)
         if not self.chats:
-            self.chat.addItem("No group or channel where this account may invite")
+            self.chat.addItem(tr("No group or channel where this account may invite"))
         self.refresh()
 
     def refresh(self):
         running = self.window.task_running(self.key)
         self.run_button.setEnabled(not running and not self.resolving and bool(self.chats))
         self.stop.setEnabled(running)
+        if self.was_running and not running:
+            self.load_pace()
+        self.was_running = running
 
     def on_collect(self):
         if not self.chats:
-            QMessageBox.information(self, "Collect from chat", "No chat loaded yet.")
+            QMessageBox.information(self, tr("Collect from chat"), tr("No chat loaded yet."))
             return
         labels = [label for _, label in self.chats]
-        label, ok = QInputDialog.getItem(self, "Collect from chat", "Chat", labels, 0, False)
+        label, ok = QInputDialog.getItem(self, tr("Collect from chat"), tr("Chat"), labels, 0, False)
         if not ok:
             return
         chat_id = next(cid for cid, lab in self.chats if lab == label)
@@ -266,21 +292,23 @@ class InviterDialog(QDialog):
         try:
             rows = future.result()
         except Exception as e:
-            QMessageBox.warning(self, "Collect from chat", str(e))
-            self.window.log(f"✗ [{self.name}] collect: {type(e).__name__}: {e}")
+            QMessageBox.warning(self, tr("Collect from chat"), str(e))
+            self.window.log(tr("✗ [{}] collect: {}: {}", self.name, type(e).__name__, e))
             return
-        lines = collect_lines(rows)
+        if rows["why"]:
+            QMessageBox.information(self, tr("Collect from chat"), read_summary(rows))
+        lines = collect_lines(rows["users"])
         self.users.setPlainText("\n".join(lines))
-        self.window.log(f"✓ [{self.name}] collected {len(lines)} user(s) from the chat")
+        self.window.log(tr("✓ [{}] collected {} user(s) from the chat", self.name, len(lines)))
 
     def on_run(self):
         chat_id = self.chat.currentData()
         if chat_id is None:
-            QMessageBox.information(self, "Inviter", "Pick a chat first.")
+            QMessageBox.information(self, tr("Inviter"), tr("Pick a chat first."))
             return
         targets = parse_targets(self.users.toPlainText())
         if not targets:
-            QMessageBox.information(self, "Inviter", "Add some @usernames or numeric ids first.")
+            QMessageBox.information(self, tr("Inviter"), tr("Add some @usernames or numeric ids first."))
             return
         self.chat_id = chat_id
         self.ids = [t.id for t in targets if t.id]
@@ -293,11 +321,11 @@ class InviterDialog(QDialog):
     def start(self):
         self.resolving = False
         if not self.ids:
-            QMessageBox.warning(self, "Inviter", "No user could be resolved to invite.")
+            QMessageBox.warning(self, tr("Inviter"), tr("No user could be resolved to invite."))
             self.refresh()
             return
         self.window.start_task(self.key, self.window.call(self.account, telegram.invite_users, self.chat_id,
-                                                          self.ids, self.window.emitter(self.account)), "inviting")
+                                                          self.ids, self.window.emitter(self.account)), tr("inviting"))
         self.refresh()
 
     def on_stop(self):
@@ -305,21 +333,21 @@ class InviterDialog(QDialog):
         self.refresh()
 
 
-class BoostDialog(QDialog):
+class BoostDialog(theme.Dialog):
     """Apply one premium boost slot to a channel with this account."""
 
     def __init__(self, window, account: Account):
         super().__init__(window)
         self.window, self.account = window, account
-        self.setWindowTitle(f"Boost — {account.name or account.session}")
+        self.setWindowTitle(tr("Boost — {}", account.name or account.session))
         self.setMinimumWidth(440)
         self.chat = QComboBox()
-        self.chat.addItem("Loading…")
-        self.boost = QPushButton("Boost", objectName="primary", enabled=False)
+        self.chat.addItem(tr("Loading…"))
+        self.boost = QPushButton(tr("Boost"), objectName="primary", enabled=False)
         self.boost.clicked.connect(self.on_boost)
         form = QFormLayout()
-        form.addRow("Channel", self.chat)
-        form.addRow(QLabel("Needs a Premium account that may boost this channel.", objectName="muted"))
+        form.addRow(tr("Channel"), self.chat)
+        form.addRow(QLabel(tr("Needs a Premium account that may boost this channel."), objectName="muted"))
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.boost)
@@ -330,12 +358,12 @@ class BoostDialog(QDialog):
         try:
             chats = future.result()
         except Exception as e:
-            self.chat.addItem(f"Could not load chats: {e}")
+            self.chat.addItem(tr("Could not load chats: {}", e))
             return
         for chat_id, label in chats:
             self.chat.addItem(label, chat_id)
         if not chats:
-            self.chat.addItem("No chats")
+            self.chat.addItem(tr("No chats"))
         self.boost.setEnabled(bool(chats))
 
     def on_boost(self):
@@ -344,10 +372,10 @@ class BoostDialog(QDialog):
 
     def on_boosted(self, future):
         self.boost.setEnabled(True)
-        self.window.log_result(self.account, future, lambda title: f"boosted {title}")
+        self.window.log_result(self.account, future, lambda title: tr("boosted {}", title))
 
 
-class StoryViewDialog(QDialog):
+class StoryViewDialog(theme.Dialog):
     """View the current stories of chosen peers as this account's own reads."""
 
     def __init__(self, window, account: Account):
@@ -356,24 +384,24 @@ class StoryViewDialog(QDialog):
         self.key = f"stories/{account.session}"
         self.name = account.name or account.session
         self.chats: list[tuple[int, str]] = []
-        self.setWindowTitle(f"Story views — {self.name}")
+        self.setWindowTitle(tr("Story views — {}", self.name))
         self.setMinimumWidth(480)
-        self.peers = QPlainTextEdit(placeholderText="@usernames or numeric ids, one per line")
+        self.peers = QPlainTextEdit(placeholderText=tr("@usernames or numeric ids, one per line"))
         self.peers.setFixedHeight(140)
-        pick = QPushButton("Pick from chats…")
+        pick = QPushButton(tr("Pick from chats…"))
         pick.clicked.connect(self.on_pick)
-        self.run_button = QPushButton("Run", objectName="primary")
+        self.run_button = QPushButton(tr("Run"), objectName="primary")
         self.run_button.clicked.connect(self.on_run)
-        self.stop = QPushButton("Stop")
+        self.stop = QPushButton(tr("Stop"))
         self.stop.clicked.connect(self.on_stop)
         row = QHBoxLayout()
         row.addWidget(self.run_button)
         row.addWidget(self.stop)
         row.addStretch()
         form = QFormLayout()
-        form.addRow("Peers", self.peers)
+        form.addRow(tr("Peers"), self.peers)
         form.addRow(pick)
-        form.addRow(QLabel("Views each peer's current stories; progress appears in the log.",
+        form.addRow(QLabel(tr("Views each peer's current stories; progress appears in the log."),
                            objectName="muted"))
         layout = QVBoxLayout(self)
         layout.addLayout(form)
@@ -397,10 +425,10 @@ class StoryViewDialog(QDialog):
 
     def on_pick(self):
         if not self.chats:
-            QMessageBox.information(self, "Pick from chats", "No chats loaded yet.")
+            QMessageBox.information(self, tr("Pick from chats"), tr("No chats loaded yet."))
             return
-        box = QDialog(self)
-        box.setWindowTitle("Pick from chats")
+        box = theme.Dialog(self)
+        box.setWindowTitle(tr("Pick from chats"))
         box.setMinimumSize(420, 360)
         listing = QListWidget()
         for chat_id, label in self.chats:
@@ -424,10 +452,10 @@ class StoryViewDialog(QDialog):
     def on_run(self):
         peers = peer_targets(self.peers.toPlainText())
         if not peers:
-            QMessageBox.information(self, "Story views", "Add some peers first.")
+            QMessageBox.information(self, tr("Story views"), tr("Add some peers first."))
             return
         self.window.start_task(self.key, self.window.call(self.account, telegram.view_stories, peers,
-                                                          self.window.emitter(self.account)), "viewing stories")
+                                                          self.window.emitter(self.account)), tr("viewing stories"))
         self.refresh()
 
     def on_stop(self):

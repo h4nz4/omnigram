@@ -11,7 +11,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from omnigram.settings import read_text, write_private
 from omnigram.templates import render
+
+TRIES = 3  # attempts at one step before the subscriber is given up
+RETRY_AFTER = timedelta(hours=1)
 
 
 @dataclass
@@ -32,7 +36,8 @@ class Funnel:
 def new_entry(now: datetime, funnel: Funnel) -> dict:
     """A fresh subscription at step 0, due `steps[0].hours` from `now`."""
     delay = funnel.steps[0].hours if funnel.steps else 0
-    return {"step": 0, "due_at": now + timedelta(hours=delay), "done": not funnel.steps, "started": now}
+    return {"step": 0, "due_at": now + timedelta(hours=delay), "done": not funnel.steps, "started": now,
+            "tries": 0, "failed": False}
 
 
 def due_entries(entries: dict, funnel: Funnel, now: datetime) -> list[int]:
@@ -54,11 +59,28 @@ def enroll(entries: dict, funnel: Funnel, key, now: datetime) -> bool:
 
 def advance(entry: dict, funnel: Funnel, now: datetime) -> dict:
     """Move the entry past the step just sent; marks it done when no steps remain."""
+    entry["tries"] = 0
     step = entry["step"] + 1
     if step >= len(funnel.steps):
         entry.update(step=step, done=True)
         return entry
     entry.update(step=step, due_at=now + timedelta(hours=funnel.steps[step].hours))
+    return entry
+
+
+def fail(entry: dict, funnel: Funnel, now: datetime) -> dict:
+    """The current step could not be sent: due again in RETRY_AFTER, given up for good after TRIES."""
+    entry["tries"] = entry.get("tries", 0) + 1
+    if entry["tries"] >= TRIES:
+        entry.update(done=True, failed=True)
+    else:
+        entry["due_at"] = now + RETRY_AFTER
+    return entry
+
+
+def leave(entry: dict, funnel: Funnel, now: datetime) -> dict:
+    """The subscriber opted out: nothing more is sent, and writing again doesn't enroll them again."""
+    entry["done"] = True
     return entry
 
 
@@ -79,7 +101,8 @@ def serialize(funnel: Funnel, entries: dict) -> dict:
     """JSON-safe snapshot: the funnel itself plus per-recipient state (ids become strings)."""
     return {"funnel": {"name": funnel.name, "kind": funnel.kind, "steps": [asdict(s) for s in funnel.steps]},
             "entries": {str(rid): {"step": e["step"], "due_at": e["due_at"].isoformat(),
-                                   "done": e["done"], "started": e["started"].isoformat()}
+                                   "done": e["done"], "started": e["started"].isoformat(),
+                                   "tries": e.get("tries", 0), "failed": e.get("failed", False)}
                         for rid, e in entries.items()}}
 
 
@@ -91,16 +114,15 @@ def deserialize(data: dict) -> tuple[Funnel, dict]:
                     steps=[Step(**s) for s in raw.get("steps", [])])
     entries = {int(rid) if rid.lstrip("-").isdigit() else rid:
                {"step": e["step"], "due_at": datetime.fromisoformat(e["due_at"]),
-                "done": e["done"], "started": datetime.fromisoformat(e["started"])}
+                "done": e["done"], "started": datetime.fromisoformat(e["started"]),
+                "tries": e.get("tries", 0), "failed": e.get("failed", False)}  # absent in older files
                for rid, e in data.get("entries", {}).items()}
     return funnel, entries
 
 
 def load(path: Path) -> tuple[Funnel, dict] | None:
-    return deserialize(json.loads(path.read_text("utf-8"))) if path.exists() else None
+    return deserialize(json.loads(read_text(path))) if path.exists() else None
 
 
 def save(path: Path, funnel: Funnel, entries: dict):
-    tmp = path.with_suffix(".tmp")  # write-then-rename, same as store._write_json
-    tmp.write_text(json.dumps(serialize(funnel, entries), ensure_ascii=False, indent=2), "utf-8")
-    tmp.replace(path)
+    write_private(path, json.dumps(serialize(funnel, entries), ensure_ascii=False, indent=2))

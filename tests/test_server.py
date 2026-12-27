@@ -15,6 +15,7 @@ import aiohttp
 import pytest
 
 from omnigram import ai, chat, server, telegram, wire
+from omnigram.settings import read_text
 from omnigram.store import Account
 
 PROXY = "socks5://h:1080"
@@ -119,7 +120,7 @@ def srv(tmp_path, fakes):
     data = tmp_path / "server"
     thread, api = start(data, stop)
     api.data, api.stop, api.thread = data, stop, thread
-    api.settings = lambda: json.loads((data / "settings.json").read_text("utf-8"))
+    api.settings = lambda: json.loads(read_text(data / "settings.json"))
     api("POST", "/settings", {"values": {"api_id": "1", "api_hash": "h"}})
     yield api
     stop.set()
@@ -287,6 +288,43 @@ def test_a_desktop_chat_window_runs_on_the_servers_connection(srv, monkeypatch):
             break
         threading.Event().wait(0.02)
     assert str(srv.data / "sessions" / "acc.session") not in telegram.LINKS  # the connection let go
+
+
+def test_the_servers_broadcasts_can_be_listed_read_and_deleted(srv, monkeypatch):
+    from omnigram import runs
+    from omnigram.broadcast import Recipient
+    async def run_broadcast(session, api_id, api_hash, proxy, path, emit, watch):
+        run = runs.load(path)
+        run.watch = watch
+        run.set_state("running")
+        run.mark(0, "sent")
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(telegram, "run_broadcast", run_broadcast)
+    upload(srv)
+    old = runs.create(srv.data, "acc", "Hi", [Recipient(1), Recipient(2)])
+    old.mark(0, "sending")  # and then the server was killed
+    going = runs.create(srv.data, "acc", "Hi", [Recipient(1), Recipient(2)])
+    other = runs.create(srv.data, "gone", "Hi", [Recipient(1)])  # an account that isn't here
+    events = Events(srv.url, srv.token)
+    srv("POST", "/jobs", {"key": "broadcast/acc", "verb": "b", "session": "acc", "fn": "run_broadcast", "kwargs": {},
+                          "args": wire.encode([going.path, wire.MARKERS["emit"](), wire.MARKERS["run_events"]()], srv.data)})
+    event = events.wait(lambda m: m["kind"] == "run_event" and m["event"]["e"] == "sent")
+    assert event["run"] == going.id and event["row"]["counts"]["sent"] == 1
+
+    listed = srv("GET", "/runs")
+    assert {r["id"]: r["state"] for r in listed["runs"]} == {old.id: "stopped", going.id: "running"}
+    assert listed["running"] == [going.id] and "recipients" not in json.dumps(listed)
+    whole = srv("GET", f"/runs/{going.id}")
+    assert whole["running"] and len(whole["head"]["recipients"]) == 2 and '"sent"' in whole["events"]
+
+    assert "stop it first" in srv("DELETE", f"/runs/{going.id}")["error"] and going.path.exists()
+    assert srv("DELETE", f"/runs/{other.id}")["status"] == 404 and other.path.exists()
+    for name in ("..%2Fsettings", "acc", "..%2Facc__20260101-000000"):
+        assert srv("GET", f"/runs/{name}")["status"] == 404
+    assert srv("DELETE", f"/runs/{old.id}")["ok"] and not old.path.exists()
+    assert not old.path.with_suffix(".jsonl").exists()
+    assert "no longer" in srv("GET", f"/runs/{old.id}")["error"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Unix sockets")

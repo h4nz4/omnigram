@@ -8,8 +8,10 @@ from pathlib import Path
 import aiohttp
 import pytest
 
-from omnigram import ai, chat, remote, telegram, wire
-from omnigram.engine import Emit, Engine
+from omnigram import ai, chat, limits, remote, runs, telegram, wire
+from omnigram.broadcast import Recipient
+from omnigram.engine import Emit, Engine, RunEvents
+from omnigram.settings import read_text
 from omnigram.store import Account
 
 from test_server import FakeChatClient, start  # noqa: F401 - the server helpers
@@ -96,15 +98,15 @@ def move_in(engine, client):
     on_loop(client.move_in(account, engine.account_files("acc")))
     account.placement = "server"
     for rel in engine.account_files("acc"):
-        if rel.startswith("jobs/"):
+        if rel.startswith(("jobs/", "runs/")):
             (engine.root / rel).unlink()
 
 
 def test_the_desktop_learns_the_servers_state(pair):
     engine, client, api = pair
     assert client.state == "online" and client.jobs == {} and client.accounts == {}
-    wait_for(lambda: json.loads((api.data / "settings.json").read_text("utf-8")).get("desktop_tz"))
-    pushed = json.loads((api.data / "settings.json").read_text("utf-8"))
+    wait_for(lambda: json.loads(read_text(api.data / "settings.json")).get("desktop_tz"))
+    pushed = json.loads(read_text(api.data / "settings.json"))
     assert pushed["desktop_tz"] == "Europe/Belgrade" and pushed["api_id"] == "1"
 
 
@@ -286,3 +288,119 @@ def test_a_server_backup_restores_here_as_local_accounts(pair, tmp_path):
     restored = fresh.load()[0]
     assert restored.placement == "local" and restored.proxy == PROXY
     assert ai.ProfileStore.load(tmp_path / "fresh" / "ai" / "acc.json").defaults == {"about_me": "me"}
+
+
+def test_limits_reach_the_server_and_the_used_allowance_travels_with_the_account(pair, fakes):
+    engine, client, api = pair
+    account = engine.account("acc")
+    limits.Ledger(engine.root / "usage" / "acc.json").record("send", 12)
+    move_in(engine, client)
+    limits.save(engine.settings, "slowest")
+    engine.settings.set("check_before_broadcast", False)
+    on_loop(client.push_settings())
+    pushed = json.loads(read_text(api.data / "settings.json"))
+    assert pushed["limits"] == {"profile": "slowest"} and pushed["check_before_broadcast"] is False
+
+    def left():
+        used = on_loop(_await(client.call(account, "allowance")))
+        return limits.Pace(engine.settings, limits.Ledger(data=used)).left("send")
+
+    assert left() == (0, 8)  # read where the account runs
+    limits.Ledger(api.data / "usage" / "acc.json").record("send", 3)
+    assert left() == (0, 5)
+    _, files = on_loop(client.release("acc"))
+    engine.receive_files("acc", files)
+    assert limits.Pace(engine.settings, limits.Ledger(engine.root / "usage" / "acc.json")).left("send") == (0, 5)
+
+
+@pytest.fixture
+def broadcasts(monkeypatch):
+    """run_broadcast with the sends faked: two people each time, then it hangs. Returns who was messaged where."""
+    sent = []
+
+    async def run_broadcast(session, api_id, api_hash, proxy, path, emit, watch):
+        run = runs.load(Path(path))
+        run.set_state("running")
+        for i in run.waiting()[:2]:
+            run.mark(i, "sending")
+            run.mark(i, "sent")
+            sent.append(("server" if "server" in Path(path).parts else "desktop", i))
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            run.set_state("stopped")
+
+    monkeypatch.setattr(telegram, "run_broadcast", run_broadcast)
+    return sent
+
+
+def test_a_running_broadcast_moves_to_the_server_and_back_messaging_nobody_twice(pair, broadcasts):
+    engine, client, api = pair
+    run = runs.create(engine.root, "acc", "Hi", [Recipient(n) for n in range(1, 8)])
+    engine.start("broadcast/acc", engine.call(engine.account("acc"), "run_broadcast", run.path, Emit(), RunEvents()), "b")
+    wait_for(lambda: len(broadcasts) == 2)
+    move_in(engine, client)
+    wait_for(lambda: len(broadcasts) == 4 and "broadcast/acc" in client.jobs)
+    assert not list((engine.root / "runs").iterdir())  # nothing left here that could be continued by mistake
+
+    _, files = on_loop(client.release("acc"))
+    engine.receive_files("acc", files)
+    on_loop(client.remove("acc"))
+    assert not list((api.data / "runs").iterdir())
+    engine.account("acc").placement = "local"
+    assert engine.resume() == 1
+    wait_for(lambda: len(broadcasts) == 6)
+    assert broadcasts == [("desktop", 0), ("desktop", 1), ("server", 2), ("server", 3), ("desktop", 4), ("desktop", 5)]
+    engine.stop("broadcast/acc")
+
+
+def test_a_broadcast_started_for_a_server_account_is_kept_only_there(pair, broadcasts):
+    engine, client, api = pair
+    move_in(engine, client)
+    run = runs.create(engine.root, "acc", "Hi", [Recipient(1), Recipient(2), Recipient(3)])
+    call = client.call(engine.account("acc"), "run_broadcast", run.path, Emit(), RunEvents())
+    on_loop(client.start_job("broadcast/acc", call, "b"))
+    wait_for(lambda: broadcasts == [("server", 0), ("server", 1)])
+    assert not run.path.exists() and (api.data / "runs" / run.path.name).exists()
+    assert (api.data / "jobs" / "broadcast__acc.json").exists()  # and it continues after a server restart
+
+
+def test_the_opt_out_list_is_the_same_on_both_sides(pair):
+    engine, client, api = pair
+    there = lambda: [p["username"] for p in json.loads(read_text(api.data / "optout.json"))]
+    engine.opt_out.add(1, "ann", "hand")
+    on_loop(client.push_settings())
+    assert there() == ["ann"]
+    engine.opt_out.remove(engine.opt_out.people())
+    on_loop(client.push_settings())
+    assert there() == []
+
+    # found by a job on the server: announced, and kept by the server when the desktop's list comes back
+
+    async def announced():
+        client._on_message({"kind": "opted_out", "people": [{"id": 2, "username": "bob", "at": 1.0, "by": "reply"}]})
+
+    on_loop(announced())
+    assert engine.opt_out.find(2)
+    wait_for(lambda: there() == ["bob"])
+    # found while this desktop was away: in the first message after it connects
+    client._opted_out([{"id": 3, "username": "eve", "at": 1.0, "by": "reply"}])
+    assert engine.opt_out.find(3)["by"] == "reply"
+
+
+def test_a_server_reports_who_opted_out(pair, monkeypatch):
+    engine, client, api = pair
+
+    async def react(session, *args):
+        telegram._opt_out().add(9, "zoe")
+
+    monkeypatch.setattr(telegram, "react", react)
+    move_in(engine, client)
+    on_loop(_await(client.call(engine.account("acc"), "react")))
+    wait_for(lambda: engine.opt_out.find(9, "zoe"))
+
+    async def snapshot():
+        async with client._http.ws_connect(client._url + "/events") as ws:
+            return json.loads((await ws.receive()).data)
+
+    assert [p["id"] for p in on_loop(snapshot())["optout"]] == [9]

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from omnigram import ai, chat
+from omnigram.i18n import tr
 
 # When Jev's probability crosses these, the pipeline acts. Tuned conservatively: when in doubt, hand the chat to
 # the owner rather than send. Revisit them on real conversations (Jev is strongest in English; other languages
@@ -40,6 +41,11 @@ UPSET_AT_OR_BELOW, WARM_AT_OR_ABOVE = 1.2, 3.0  # sentiment levels 0-4 that chan
 # for others or everyone 0.06-0.07 — hence 0.5.
 GROUP_ADDRESSED = 0.5
 GROUP_WINDOW = 10 * 60
+
+# Reasons telegram.Responder recognises again in an Outcome (compare with tr(...) of the same text)
+WAITS = "outside active hours; it waits"
+GROUP_LIMIT = "group limit reached ({} an hour)"
+TOO_SOON = "too soon after its last message here ({} min apart)"
 
 SENTIMENT_LEVELS = ["Hostile or very upset", "Annoyed or negative", "Neutral", "Friendly or positive",
                     "Very warm or enthusiastic"]
@@ -174,7 +180,7 @@ async def check_draft(config: ai.ProviderConfig, profile: ai.Profile, chat_title
     state = {**_state(profile, chat_title, history, group), "draft": draft,
              "expected_language": language or profile.primary_language}
     answers = await asyncio.to_thread(ai.jev, config, state, check_questions())
-    return [DRAFT_WARNINGS[key] for key in DRAFT_WARNINGS
+    return [tr(DRAFT_WARNINGS[key]) for key in DRAFT_WARNINGS
             if answers.get(key, {}).get("noul", 0) >= DRAFT_ISSUE]
 
 
@@ -202,7 +208,7 @@ async def draft(config: ai.ProviderConfig, profile: ai.Profile, chat_title: str,
     decision = await assess(config, profile, chat_title, history, group)
     text = await write(config, profile, chat_title, history, decision, group)
     if ai.is_handoff(text):
-        return Outcome("handoff", "the AI thinks you should answer this one yourself", decision=decision)
+        return Outcome("handoff", tr("the AI thinks you should answer this one yourself"), decision=decision)
     warnings = await check_draft(config, profile, chat_title, history, text, _language(profile, decision), group)
     return Outcome("drafted", draft=text, warnings=warnings, decision=decision)
 
@@ -224,9 +230,9 @@ def group_pace(profile: ai.Profile, state: ai.ChatState, now: float) -> str:
     """Why the account may not write in the group right now ('' = it may). Nothing is saved up for later."""
     recent = [t for t in state.sent_at if now - t < 3600]
     if len(recent) >= profile.group_max_per_hour:
-        return f"group limit reached ({profile.group_max_per_hour} an hour)"
+        return tr(GROUP_LIMIT, profile.group_max_per_hour)
     if recent and now - max(recent) < profile.group_cooldown * 60:
-        return f"too soon after its last message here ({profile.group_cooldown} min apart)"
+        return tr(TOO_SOON, profile.group_cooldown)
     return ""
 
 
@@ -246,41 +252,41 @@ async def respond(ops, config: ai.ProviderConfig, profile: ai.Profile, state: ai
     Jev's `addressed`), within the group pace, in one short message sent as a reply to it.
     """
     if not history or history[-1].out:
-        return Outcome("skipped", "the last message is yours")
+        return Outcome("skipped", tr("the last message is yours"))
     if state.paused:
-        return Outcome("skipped", "paused: you took over this chat")
+        return Outcome("skipped", tr("paused: you took over this chat"))
     if not ai.within_active_hours(profile, now_local):
-        return Outcome("skipped", "outside active hours; it waits")
+        return Outcome("skipped", tr(WAITS))
     trigger = ""
     if group:
         now = now_local.timestamp()
         trigger = group_trigger(history[-1], owner_name, last_own_at(history, state), now)
         if not trigger:
-            return Outcome("skipped", "not addressed to you")
+            return Outcome("skipped", tr("not addressed to you"))
         if why := group_pace(profile, state, now):
             return Outcome("skipped", why)
     elif state.in_row >= profile.max_in_row:
-        return Outcome("handoff", f"{state.in_row} automatic replies in a row — your turn")
+        return Outcome("handoff", tr("{} automatic replies in a row — your turn", state.in_row))
     answering = history[-1].id
 
     decision = await assess(config, profile, chat_title, history, group, addressed=trigger == "ask")
     if trigger == "ask" and (decision.addressed or 0) < GROUP_ADDRESSED:
-        return Outcome("skipped", "not addressed to you", decision=decision)  # without Jev: mentions only
+        return Outcome("skipped", tr("not addressed to you"), decision=decision)  # without Jev: mentions only
     if (decision.is_bot or 0) >= BOT_SKIP:
         if group:  # a bot in a group isn't the owner's business: just don't answer it
-            return Outcome("skipped", "looks like a bot or spam", decision=decision)
-        return Outcome("handoff", "looks like a bot or spam — not answering", decision=decision)
+            return Outcome("skipped", tr("looks like a bot or spam"), decision=decision)
+        return Outcome("handoff", tr("looks like a bot or spam — not answering"), decision=decision)
     if (decision.needs_owner or 0) >= OWNER_HANDOFF:
-        return Outcome("handoff", "this needs you personally", decision=decision)
+        return Outcome("handoff", tr("this needs you personally"), decision=decision)
     if decision.needs_reply is not None and decision.needs_reply < NO_REPLY_BELOW:
-        return Outcome("skipped", "nothing to answer", decision=decision)
+        return Outcome("skipped", tr("nothing to answer"), decision=decision)
 
     text = await write(config, profile, chat_title, history, decision, group)
     if ai.is_handoff(text):
-        return Outcome("handoff", "the AI asked you to take over", decision=decision)
+        return Outcome("handoff", tr("the AI asked you to take over"), decision=decision)
     warnings = await check_draft(config, profile, chat_title, history, text, _language(profile, decision), group)
     if warnings:
-        return Outcome("handoff", "held back: " + "; ".join(warnings), draft=text, warnings=warnings,
+        return Outcome("handoff", tr("held back: ") + "; ".join(warnings), draft=text, warnings=warnings,
                        decision=decision)
 
     await ops.sleep(ai.reply_delay(profile, rng))
@@ -296,7 +302,7 @@ async def respond(ops, config: ai.ProviderConfig, profile: ai.Profile, state: ai
         # the conversation may have moved on while we waited or "typed": a newer message gets its own reply
         latest = await ops.latest_id(chat_id)
         if latest != answering and latest not in {m.id for m in sent}:
-            return Outcome("sent" if sent else "superseded", "a newer message arrived", [m.text for m in sent],
+            return Outcome("sent" if sent else "superseded", tr("a newer message arrived"), [m.text for m in sent],
                            text, decision=decision, messages=sent)
         sent.append(await ops.send_text(chat_id, part))
     await ops.mark_read(chat_id, answering)  # replying reads the chat, as it does in Telegram

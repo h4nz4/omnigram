@@ -26,8 +26,11 @@ A cross-platform (Windows / macOS / Linux) desktop app for managing your own Tel
 - **AI replies** — per chat: Draft (the AI suggests, you send) or Auto (it answers with human pacing), writing as you in your languages and style. A chat model (OpenRouter or any OpenAI-compatible endpoint) writes; [Jev](https://typesafe.ai) decides — the contact's language and mood, whether to answer, when to hand the chat back to you, and whether a draft is safe to send. A background autopilot keeps Auto chats answered with the chat window closed; in groups it speaks only when addressed.
 - **Server mode** — keep accounts working while the app, or your computer, is off: the app installs Omnigram on a Linux server you control over SSH, and warm-ups, the AI autopilot, funnels, listeners, the online keeper and the status bot run there. See [Server mode](#server-mode).
 - **Warm-up** — ramped, multi-day own-presence activity inside each account's local active hours.
+- **Broadcasts** — every broadcast is saved with one result per recipient: stop it, continue it, close the app and it goes on after the next start, without messaging anyone twice. Only people who know the account get the message: they wrote to it, are a mutual contact, or are in a group or channel it administers. Whoever answers with just "stop" goes on an opt-out list that covers all accounts and funnels too. Mailing → Runs lists them all, also those of accounts on your server, and exports results (CSV) and logs.
+- **Limits** — one pace for all accounts (four profiles or your own numbers), with an hourly and daily allowance per account for messages, invites and reading members; a check with @SpamBot before a broadcast, and a rest after Telegram blocks an account. Telegram publishes no safe numbers, so no profile is a guarantee.
 - **Content & chats** — templates, scheduled posts, forwarding, chat cleanup, auto-responder, word monitoring.
 - **Converters** — tdata → Telethon session, Pyrogram → Telethon session.
+- **Languages** — English and Russian: Settings → Language (starts in your system's language).
 
 Accounts and their metadata are stored locally in the platform's app-data folder; nothing is sent anywhere except to Telegram (optionally through your proxy).
 
@@ -67,6 +70,9 @@ Run the tests:
 ```bash
 uv run pytest
 ```
+
+Add a language: copy `omnigram/locale/ru.json` to `<code>.json`, translate the values (keep the `{}` fields; `{1}` and
+`{0}` reorder them) and add the code to `LANGUAGES` in `omnigram/i18n.py`. The tests list anything missing.
 
 Build a portable app for your current OS into `dist/` (the same script the release pipeline runs on each platform):
 

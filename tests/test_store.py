@@ -9,7 +9,7 @@ def test_store_roundtrip_and_trash(tmp_path):
     (store.sessions / "a.session").touch()
     (store.sessions / "b.session").touch()
     a, b = store.load()
-    a.phone, a.proxy, b.status = "84993297918", "socks5://u:p@1.2.3.4:1080", "dead"
+    a.phone, a.proxy, b.status = "84912345678", "socks5://u:p@1.2.3.4:1080", "dead"
     store.save([a, b])
     assert store.load() == [a, b]
     assert a.geo == "VN"

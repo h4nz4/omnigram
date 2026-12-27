@@ -11,7 +11,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QWidget
 
-from omnigram import ai, chat, chat_window, telegram
+from omnigram import ai, chat, chat_window, telegram, theme
 from omnigram.store import Account
 
 NOW = datetime.now(timezone.utc)
@@ -305,7 +305,7 @@ def test_draft_mode_puts_a_suggestion_in_the_composer(ai_win):
     open_chat(ai_win)
     set_mode(ai_win, "draft")
     assert ai_win.composer.toPlainText() == "sounds good!"  # the last message was Alice's: drafted at once
-    assert ai_win.badges[ALICE] == ("DRAFT", "#6ab3f3")
+    assert ai_win.badges[ALICE] == ("DRAFT", theme.ACCENT)
     assert not any(c[0] == "send_text" for c in FakeClient.instances[0].calls)  # nothing sent by itself
 
 
@@ -314,7 +314,7 @@ def test_auto_mode_answers_a_live_message_and_you_can_take_over(ai_win):
     open_chat(ai_win)
     set_mode(ai_win, "auto")  # Alice's last message is answered straight away
     assert ("send_text", ALICE, "sounds good!", None) in client.calls
-    assert ai_win.badges[ALICE] == ("AUTO", "#22c55e")
+    assert ai_win.badges[ALICE] == ("AUTO", theme.GOOD)
     assert ai_win.store().state(ALICE).in_row == 1
 
     ai_win.composer.setPlainText("I'll take it from here")
@@ -334,7 +334,7 @@ def test_a_handoff_flags_the_chat_for_you(ai_win):
     open_chat(ai_win)
     set_mode(ai_win, "auto")
     assert ai_win.store().state(ALICE).flag == "this needs you personally"
-    assert ai_win.badges[ALICE] == ("⚑", "#f59e0b") and "needs you" in ai_win.ai_flag.text()
+    assert ai_win.badges[ALICE] == ("YOUR TURN", theme.NEEDS_YOU) and "needs you" in ai_win.ai_flag.text()
     assert not any(c[0] == "send_text" for c in FakeClient.instances[0].calls)
 
 

@@ -3,7 +3,6 @@ import re
 
 from PySide6.QtWidgets import (
     QComboBox,
-    QDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -15,7 +14,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from omnigram import telegram
+from omnigram import telegram, theme
+from omnigram.i18n import tr
 from omnigram.store import Account
 
 
@@ -49,7 +49,7 @@ def fill_chats(combo: QComboBox, chats: list[tuple[int, str]]):
         combo.addItem(label, chat_id)
 
 
-class ForwarderDialog(QDialog):
+class ForwarderDialog(theme.Dialog):
     """Forward the latest messages from one chat into another, on one connection."""
 
     def __init__(self, window, account: Account):
@@ -57,22 +57,22 @@ class ForwarderDialog(QDialog):
         self.window, self.account = window, account
         self.key = f"forward/{account.session}"
         self.ready = False
-        self.setWindowTitle(f"Forward messages — {account.name or account.session}")
+        self.setWindowTitle(tr("Forward messages — {}", account.name or account.session))
         self.setMinimumWidth(460)
 
         self.source = QComboBox(enabled=False)
         self.target = QComboBox(enabled=False)
-        self.limit = QSpinBox(minimum=0, maximum=1_000_000, specialValueText="everything (0)")
-        self.run = QPushButton("Run", objectName="primary", enabled=False)
+        self.limit = QSpinBox(minimum=0, maximum=1_000_000, specialValueText=tr("everything (0)"))
+        self.run = QPushButton(tr("Run"), objectName="primary", enabled=False)
         self.run.clicked.connect(self.on_run)
-        self.stop = QPushButton("Stop", enabled=False)
+        self.stop = QPushButton(tr("Stop"), enabled=False)
         self.stop.clicked.connect(self.on_stop)
 
         form = QFormLayout()
-        form.addRow("From", self.source)
-        form.addRow("To", self.target)
-        form.addRow("Limit", self.limit)
-        form.addRow(QLabel("A large limit means many messages; 0 forwards everything.", objectName="muted"))
+        form.addRow(tr("From"), self.source)
+        form.addRow(tr("To"), self.target)
+        form.addRow(tr("Limit"), self.limit)
+        form.addRow(QLabel(tr("A large limit means many messages; 0 forwards everything."), objectName="muted"))
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addLayout(row(self.run, self.stop))
@@ -83,7 +83,7 @@ class ForwarderDialog(QDialog):
         try:
             chats = future.result()
         except Exception as e:
-            QMessageBox.warning(self, "Forward messages", str(e))
+            QMessageBox.warning(self, tr("Forward messages"), str(e))
             self.window.log(f"✗ [{self.account.name or self.account.session}] {e}")
             return
         for combo in (self.source, self.target):
@@ -101,13 +101,13 @@ class ForwarderDialog(QDialog):
 
     def on_run(self):
         if self.source.currentData() == self.target.currentData():
-            QMessageBox.warning(self, "Forward messages", "Pick two different chats.")
+            QMessageBox.warning(self, tr("Forward messages"), tr("Pick two different chats."))
             return
         self.window.start_task(
             self.key,
             self.window.call(self.account, telegram.forward, self.source.currentData(), self.target.currentData(),
                              self.limit.value(), self.window.emitter(self.account)),
-            "forwarding")
+            tr("forwarding"))
         self.refresh()
 
     def on_stop(self):
@@ -115,7 +115,7 @@ class ForwarderDialog(QDialog):
         self.refresh()
 
 
-class ClonerDialog(QDialog):
+class ClonerDialog(theme.Dialog):
     """Copy a chat's messages into a new chat the account owns (real copies, no forward links)."""
 
     def __init__(self, window, account: Account):
@@ -123,27 +123,27 @@ class ClonerDialog(QDialog):
         self.window, self.account = window, account
         self.key = f"clone/{account.session}"
         self.ready, self.auto_title = False, ""
-        self.setWindowTitle(f"Clone chat — {account.name or account.session}")
+        self.setWindowTitle(tr("Clone chat — {}", account.name or account.session))
         self.setMinimumWidth(460)
 
         self.source = QComboBox(enabled=False)
         self.source.currentTextChanged.connect(self.on_source)
         self.title = QLineEdit()
         self.kind = QComboBox()
-        self.kind.addItems(["Group", "Channel"])
-        self.limit = QSpinBox(minimum=0, maximum=1_000_000, value=100, specialValueText="everything (0)")
-        self.run = QPushButton("Run", objectName="primary", enabled=False)
+        self.kind.addItems([tr("Group"), tr("Channel")])
+        self.limit = QSpinBox(minimum=0, maximum=1_000_000, value=100, specialValueText=tr("everything (0)"))
+        self.run = QPushButton(tr("Run"), objectName="primary", enabled=False)
         self.run.clicked.connect(self.on_run)
-        self.stop = QPushButton("Stop", enabled=False)
+        self.stop = QPushButton(tr("Stop"), enabled=False)
         self.stop.clicked.connect(self.on_stop)
 
         form = QFormLayout()
-        form.addRow("Source", self.source)
-        form.addRow("New title", self.title)
-        form.addRow("New chat kind", self.kind)
-        form.addRow("Limit", self.limit)
-        form.addRow(QLabel("Messages are copied (not forwarded) into a new chat this account owns; "
-                           "0 copies everything.", objectName="muted"))
+        form.addRow(tr("Source"), self.source)
+        form.addRow(tr("New title"), self.title)
+        form.addRow(tr("New chat kind"), self.kind)
+        form.addRow(tr("Limit"), self.limit)
+        form.addRow(QLabel(tr("Messages are copied (not forwarded) into a new chat this account owns; "
+                              "0 copies everything."), objectName="muted"))
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addLayout(row(self.run, self.stop))
@@ -154,7 +154,7 @@ class ClonerDialog(QDialog):
         try:
             chats = future.result()
         except Exception as e:
-            QMessageBox.warning(self, "Clone chat", str(e))
+            QMessageBox.warning(self, tr("Clone chat"), str(e))
             self.window.log(f"✗ [{self.account.name or self.account.session}] {e}")
             return
         fill_chats(self.source, chats)
@@ -166,7 +166,7 @@ class ClonerDialog(QDialog):
     def on_source(self):
         if self.title.text().strip() and self.title.text() != self.auto_title:
             return  # the user typed their own title
-        self.auto_title = self.source.currentText() + " copy"
+        self.auto_title = self.source.currentText() + tr(" copy")
         self.title.setText(self.auto_title)
 
     def refresh(self):
@@ -176,14 +176,14 @@ class ClonerDialog(QDialog):
 
     def on_run(self):
         if not self.title.text().strip():
-            QMessageBox.warning(self, "Clone chat", "Give the new chat a title.")
+            QMessageBox.warning(self, tr("Clone chat"), tr("Give the new chat a title."))
             return
         self.window.start_task(
             self.key,
             self.window.call(self.account, telegram.clone_chat, self.source.currentData(), self.title.text().strip(),
-                             self.kind.currentText() == "Channel", self.limit.value(),
+                             self.kind.currentText() == tr("Channel"), self.limit.value(),
                              self.window.emitter(self.account)),
-            "cloning")
+            tr("cloning"))
         self.refresh()
 
     def on_stop(self):
@@ -191,28 +191,28 @@ class ClonerDialog(QDialog):
         self.refresh()
 
 
-class ReporterDialog(QDialog):
+class ReporterDialog(theme.Dialog):
     """Report specific messages of a chat to Telegram's moderation, on the operator's instruction."""
 
     def __init__(self, window, account: Account):
         super().__init__(window)
         self.window, self.account = window, account
         self.ready = False
-        self.setWindowTitle(f"Report messages — {account.name or account.session}")
+        self.setWindowTitle(tr("Report messages — {}", account.name or account.session))
         self.setMinimumWidth(460)
 
         self.chat = QComboBox(enabled=False)
-        self.ids = QLineEdit(placeholderText="e.g. 1-5, 8, 12")
-        self.reason = QPlainTextEdit(placeholderText="optional free text")
+        self.ids = QLineEdit(placeholderText=tr("e.g. 1-5, 8, 12"))
+        self.reason = QPlainTextEdit(placeholderText=tr("optional free text"))
         self.reason.setFixedHeight(70)
-        self.report = QPushButton("Report", objectName="primary", enabled=False)
+        self.report = QPushButton(tr("Report"), objectName="primary", enabled=False)
         self.report.clicked.connect(self.on_report)
 
         form = QFormLayout()
-        form.addRow("Chat", self.chat)
-        form.addRow("Message ids", self.ids)
-        form.addRow("Reason", self.reason)
-        form.addRow(QLabel("Ranges and lists are accepted; reports go to Telegram's moderation for review.",
+        form.addRow(tr("Chat"), self.chat)
+        form.addRow(tr("Message ids"), self.ids)
+        form.addRow(tr("Reason"), self.reason)
+        form.addRow(QLabel(tr("Ranges and lists are accepted; reports go to Telegram's moderation for review."),
                            objectName="muted"))
         layout = QVBoxLayout(self)
         layout.addLayout(form)
@@ -223,7 +223,7 @@ class ReporterDialog(QDialog):
         try:
             chats = future.result()
         except Exception as e:
-            QMessageBox.warning(self, "Report messages", str(e))
+            QMessageBox.warning(self, tr("Report messages"), str(e))
             self.window.log(f"✗ [{self.account.name or self.account.session}] {e}")
             return
         fill_chats(self.chat, chats)
@@ -234,7 +234,7 @@ class ReporterDialog(QDialog):
     def on_report(self):
         message_ids = parse_ids(self.ids.text())
         if not message_ids:
-            QMessageBox.warning(self, "Report messages", "Give at least one message id, e.g. 1-5, 8.")
+            QMessageBox.warning(self, tr("Report messages"), tr("Give at least one message id, e.g. 1-5, 8."))
             return
         self.report.setEnabled(False)
         self.window.run(
@@ -246,7 +246,7 @@ class ReporterDialog(QDialog):
         self.report.setEnabled(True)
         name = self.account.name or self.account.session
         try:
-            self.window.log(f"✓ [{name}] reported {future.result()} message(s) in {self.chat.currentText()}")
+            self.window.log(tr("✓ [{}] reported {} message(s) in {}", name, future.result(), self.chat.currentText()))
         except Exception as e:
-            QMessageBox.warning(self, "Report messages", str(e))
+            QMessageBox.warning(self, tr("Report messages"), str(e))
             self.window.log(f"✗ [{name}] {type(e).__name__}: {e}")

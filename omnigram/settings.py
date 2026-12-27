@@ -3,28 +3,45 @@ and so the desktop can push the server the part it needs (SERVER_KEYS)."""
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
-# What a server gets from the desktop: Telegram app credentials, AI, the status bot. Never the desktop-only rest
+# What a server gets from the desktop: Telegram app credentials, AI, the status bot, limits. Never the desktop-only rest
 # (favorites, the server connection itself, window preferences).
 SERVER_KEYS = ("api_id", "api_hash", "bot_token", "bot_owner", "bot_proxy", "ai_provider", "ai_base_url", "ai_key",
-               "ai_model", "jev_key", "jev_model", "jev_via")
+               "ai_model", "jev_key", "jev_model", "jev_via", "limits", "check_before_broadcast")
+
+
+def when_free(action):
+    """Run action(), retrying for about a second: Windows refuses to replace a file that anything has open (another
+    thread, an antivirus, a backup tool), and to open one that is just being replaced."""
+    for delay in (0.01, 0.02, 0.05, 0.1, 0.2, 0.5):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(delay)
+    return action()
+
+
+def read_text(path: Path) -> str:
+    return when_free(lambda: path.read_text("utf-8"))
 
 
 def write_private(path: Path, text: str):
-    """Write-then-rename (a crash never leaves half a file), owner-only on POSIX (it holds keys)."""
+    """Every save in the data folder. Write-then-rename (a crash never leaves half a file), owner-only on POSIX (it
+    holds keys)."""
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
-    tmp.replace(path)
+    when_free(lambda: tmp.replace(path))
 
 
 class Settings:
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.Lock()  # the Telethon thread reads it too (AI config, bot)
-        self.data: dict = json.loads(path.read_text("utf-8")) if path.exists() else {}
+        self.data: dict = json.loads(read_text(path)) if path.exists() else {}
 
     def get(self, key: str, default=""):
         value = self.data.get(key)

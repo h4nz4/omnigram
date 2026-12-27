@@ -8,6 +8,7 @@ import time
 from collections import Counter
 from urllib.parse import quote, urlsplit
 
+from omnigram.i18n import tr
 from omnigram.telegram import PROXY_SCHEMES, parse_proxy
 
 TELEGRAM_DC = ("149.154.167.51", 443)  # DC2; what Telethon would connect to anyway
@@ -35,7 +36,7 @@ def normalize(line: str, default_scheme: str = "socks5") -> str:
         rest = f"{quote(user, safe='')}:{quote(password, safe='')}@{host}:{port}"
     url = f"{scheme}://{rest}"
     if scheme not in PROXY_SCHEMES:
-        raise ValueError(f"unsupported proxy type {scheme!r}")
+        raise ValueError(tr("unsupported proxy type {!r}", scheme))
     parse_proxy(url)  # raises ValueError with a readable message
     return url
 
@@ -95,5 +96,5 @@ async def geo(url: str) -> tuple[str, str]:
     body = json.loads(response.partition(b"\r\n\r\n")[2] or b"{}")
     code = body.get("country_code")
     if not code:
-        raise ValueError(f"lookup failed: {str(body)[:120]}")
+        raise ValueError(tr("lookup failed: {}", str(body)[:120]))
     return code, (body.get("timezone") or {}).get("id") or ""

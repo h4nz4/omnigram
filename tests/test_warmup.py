@@ -156,4 +156,4 @@ def test_state_round_trips(tmp_path):
     actions = [Action("read", 0, 1.5), Action("online", 1, 90000.0)]
     warmup.save(path, actions, ["@chan"], 1)
     assert warmup.load(path) == (actions, ["@chan"], 1)
-    assert not path.with_suffix(".tmp").exists()
+    assert not list(tmp_path.glob("*.tmp"))
